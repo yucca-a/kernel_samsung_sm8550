@@ -26,15 +26,9 @@ else
 endif
 
 
-REPO_LINK := $(shell cd $(BBG_DIR) && $(GIT_BIN) remote get-url origin 2>/dev/null)
-COMMIT_SHA := $(shell cd $(BBG_DIR) && $(GIT_BIN) rev-parse --short=8 HEAD 2>/dev/null)
-
-ifeq ($(strip $(REPO_LINK)),)
-  REPO_LINK := https://github.com/vc-teahouse/Baseband-guard
-endif
-ifeq ($(strip $(COMMIT_SHA)),)
-  COMMIT_SHA := 028ff7fd
-endif
+# Pinned vendored Baseband-guard provenance (offline; do not walk up to parent kernel .git)
+REPO_LINK := https://github.com/vc-teahouse/Baseband-guard
+COMMIT_SHA := 028ff7fd
 
 ifeq ($(shell grep -q "file_ioctl_compat" $(srctree)/include/linux/lsm_hook_defs.h $(srctree)/include/linux/lsm_hooks.h 2>/dev/null && echo true),true)
     ccflags-y += -DBB_HAS_IOCTL_COMPAT
