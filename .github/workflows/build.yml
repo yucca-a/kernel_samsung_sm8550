@@ -1,0 +1,111 @@
+name: Build SM8550 LKM Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish ZIP, boot.img, and SHA256SUMS as a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Install Prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
+            libfdt-dev python3 rsync cpio lz4 kmod patch device-tree-compiler dwarves \
+            git curl zip unzip zstd xz-utils ccache
+
+      - name: Install SM8550 Toolchain (clang-r450784e)
+        run: |
+          mkdir -p toolchain_samsung_sm8550/kernel_platform/prebuilts
+          curl -fL --retry 3 -o toolchain.tar.xz \
+            https://github.com/yucca-a/sm8550-toolchain/releases/download/clang-r450784e/sm8550-toolchain-clang-r450784e.tar.xz
+          tar -xf toolchain.tar.xz -C toolchain_samsung_sm8550/kernel_platform/prebuilts
+          rm -f toolchain.tar.xz
+
+      - name: Checkout AnyKernel3
+        uses: actions/checkout@v4
+        with:
+          repository: fei-ke/AnyKernel3
+          ref: s25
+          path: AnyKernel3_sm8550
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-sm8550-lkm-${{ github.run_id }}
+          restore-keys: |
+            ccache-sm8550-lkm-
+
+      - name: Run Repository Self-Tests
+        working-directory: source
+        run: |
+          python3 scripts/test_build_entry.py
+          bash build/test_feature_integration.sh
+          python3 build/test_feature_failures.py
+          python3 build/test_rekernel_permissions.py
+
+      - name: Check and Build (ZIP + Samsung v4 boot.img)
+        working-directory: source
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+        run: |
+          ./build.sh lkm --pack --jobs "$(nproc)" --check
+          ./build.sh lkm --pack --jobs "$(nproc)"
+
+      - name: Compute SHA-256 Checksums
+        working-directory: source/out/lkm
+        run: |
+          sha256sum SM8550_LKM_*.zip SM8550_LKM_*_boot.img arch/arm64/boot/Image > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SM8550-lkm-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            source/out/lkm/arch/arm64/boot/Image
+            source/out/lkm/SM8550_LKM_*.zip
+            source/out/lkm/SM8550_LKM_*_boot.img
+            source/out/lkm/SHA256SUMS
+
+      - name: Publish GitHub Release (optional)
+        if: ${{ inputs.create_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: source
+        run: |
+          REL="$(cat out/lkm/include/config/kernel.release)"
+          SHORT="$(git rev-parse --short=7 HEAD)"
+          TAG="sm8550-lkm-${REL%%-*}-${SHORT}"
+          gh release create "$TAG" \
+            out/lkm/SM8550_LKM_*.zip \
+            out/lkm/SM8550_LKM_*_boot.img \
+            out/lkm/SHA256SUMS \
+            --title "SM8550 LKM ${REL}" \
+            --notes-file out/lkm/SHA256SUMS || \
+          gh release upload "$TAG" \
+            out/lkm/SM8550_LKM_*.zip \
+            out/lkm/SM8550_LKM_*_boot.img \
+            out/lkm/SHA256SUMS \
+            --clobber
