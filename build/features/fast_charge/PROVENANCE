@@ -1,0 +1,8 @@
+Source: local yucca-a universal Samsung fast-charge temperature relief hook
+Original commit: 81f0fba42f0b75e8bbd771c775cc8042bdd1a238
+License: GPL-2.0
+
+Control interface: /proc/yucca_fast_charge (0 = disabled by default, 1 = enabled).
+Attaches a kretprobe to sec_battery's sec_bat_get_temperature() with a hard
+45.0 C safety ceiling. Wired via CONFIG_YUCCA_FAST_CHARGE so it can be toggled
+cleanly per build without dirtying upstream drivers/misc files.

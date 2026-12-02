@@ -1,0 +1,6 @@
+Source: https://github.com/vc-teahouse/Baseband-guard
+Commit: 028ff7fd509e2104596da7cc1ef8e6ce2a0c9082
+License: GPL-2.0
+
+Vendored locally for offline, deterministic LKM-only builds across SM8550,
+SM8650, and SM8750 without fetching floating upstream setup scripts at build time.

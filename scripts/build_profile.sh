@@ -6,4 +6,4 @@ BUILD_CLANG=clang-r450784e
 BUILD_DEFCONFIG=gki_defconfig
 BUILD_TOOLCHAIN_REPO=toolchain_samsung_sm8550
 BUILD_ANYKERNEL=AnyKernel3_sm8550
-BUILD_NATIVE=scripts/build/build.sh
+BUILD_NATIVE=build/build.sh

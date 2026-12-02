@@ -6,20 +6,23 @@ kernel_entry_usage() {
   cat <<HELP
 Usage: ./build.sh [lkm] [options]
 
-  --mode MODE           lkm only (default: lkm)
-  --jobs N, -j N        parallel jobs (default: JOBS or 16)
-  --pack / --no-pack    build Image with / without AnyKernel3 zip (default: no zip)
-  --out-dir DIR         output directory (default: out/<mode>)
-  --toolchain-dir DIR   Samsung prebuilts directory
-  --anykernel-dir DIR   AnyKernel3 template, needed only with --pack
-  --check               validate local prerequisites; no downloads or source edits
-  --help, -h            show this help
+  --mode MODE             lkm only (default: lkm)
+  --jobs N, -j N          parallel jobs (default: JOBS or 16)
+  --pack / --no-pack      build AnyKernel3 zip (and Samsung v4 boot.img unless --no-boot-img)
+  --boot-img / --no-boot-img
+                          build Samsung v4 kernel-only boot.img (default: follows --pack)
+  --out-dir DIR           output directory (default: out/<mode>)
+  --toolchain-dir DIR     Samsung prebuilts directory
+  --anykernel-dir DIR     AnyKernel3 template, needed only with --pack
+  --check                 validate local prerequisites; no downloads or source edits
+  --help, -h              show this help
 
 Relative paths are resolved against the repository root, regardless of cwd.
-Environment: MODE, JOBS, OUT_DIR, TOOLCHAIN_DIR, ANYKERNEL_DIR, USE_CCACHE,
-CCACHE_DIR, CCACHE_MAXSIZE. CLI options override environment values.
+Environment: MODE, JOBS, OUT_DIR, TOOLCHAIN_DIR, ANYKERNEL_DIR, PACK, ZIP_AFTER,
+BOOT_IMG, BOOT_OS_VERSION, BOOT_OS_PATCH_LEVEL, USE_CCACHE, CCACHE_DIR,
+CCACHE_MAXSIZE. CLI options override environment values.
 PACK and ZIP_AFTER remain aliases; conflicting values are rejected unless
---pack / --no-pack is supplied. Legacy PACK=1 also copies the zip to ../ for CI.
+--pack / --no-pack is supplied. Legacy PACK=1 also copies artifacts to ../ for CI.
 Set CI_ARTIFACT_DIR to override that copy destination (empty disables copying).
 Builds a kernel compatible with external KernelSU LKM; no Root module is bundled.
 HELP
@@ -29,7 +32,7 @@ kernel_entry_init() {
   source "$KROOT/scripts/build_profile.sh"
   local mode="${MODE:-$BUILD_DEFAULT_MODE}" jobs="${JOBS:-16}"
   local out="${OUT_DIR:-}" tc="${TOOLCHAIN_DIR:-}" ak="${ANYKERNEL_DIR:-}"
-  local pack='' mode_seen=0 check=0 legacy_pack="${PACK:-}" arg
+  local pack='' boot_img='' mode_seen=0 check=0 legacy_pack="${PACK:-}" arg
   while (( $# )); do
     arg=$1
     case "$arg" in
@@ -37,6 +40,8 @@ kernel_entry_init() {
       --check) check=1; shift ;;
       --pack) pack=1; shift ;;
       --no-pack) pack=0; shift ;;
+      --boot-img) boot_img=1; shift ;;
+      --no-boot-img) boot_img=0; shift ;;
       lkm|resukisu)
         (( mode_seen == 0 )) || kernel_entry_error 'Specify the mode only once.'
         mode=$arg; mode_seen=1; shift ;;
@@ -66,6 +71,14 @@ kernel_entry_init() {
     pack="${PACK:-${ZIP_AFTER:-0}}"
   fi
   [[ $pack == 0 || $pack == 1 ]] || kernel_entry_error 'PACK / ZIP_AFTER must be 0 or 1.'
+  if [[ -z $boot_img ]]; then
+    if [[ -n ${BOOT_IMG:-} ]]; then
+      boot_img="$BOOT_IMG"
+    else
+      boot_img="$pack"
+    fi
+  fi
+  [[ $boot_img == 0 || $boot_img == 1 ]] || kernel_entry_error 'BOOT_IMG must be 0 or 1.'
   [[ ${USE_CCACHE:-1} == 0 || ${USE_CCACHE:-1} == 1 ]] || kernel_entry_error 'USE_CCACHE must be 0 or 1.'
   # Resolve all paths before cd; a repository can be invoked from any directory.
   cd "$KROOT"
@@ -77,7 +90,7 @@ kernel_entry_init() {
     fi
   fi
   ak="${ak:-$KROOT/../$BUILD_ANYKERNEL}"
-  export MODE="$mode" JOBS="$jobs" PACK="$pack" ZIP_AFTER="$pack"
+  export MODE="$mode" JOBS="$jobs" PACK="$pack" ZIP_AFTER="$pack" BOOT_IMG="$boot_img"
   export OUT_DIR="$(realpath -m -- "${out:-$KROOT/out/$mode}")"
   export TOOLCHAIN_DIR="$(realpath -m -- "$tc")"
   export ANYKERNEL_DIR="$(realpath -m -- "$ak")"
@@ -103,6 +116,9 @@ kernel_entry_init() {
     [[ -f $ANYKERNEL_DIR/anykernel.sh && -f $ANYKERNEL_DIR/tools/ak3-core.sh ]] ||
       kernel_entry_error "Invalid AnyKernel3 template: $ANYKERNEL_DIR"
   fi
+  if [[ $boot_img == 1 ]]; then
+    [[ -f $KROOT/scripts/mk_boot_img.py ]] || kernel_entry_error 'Missing scripts/mk_boot_img.py'
+  fi
   # Kbuild must not write into a source directory (or a parent of the source tree).
   python3 - "$KROOT" "$OUT_DIR" <<'PYPATH'
 from pathlib import Path
@@ -127,8 +143,8 @@ PYPATH
   if [[ -f $OUT_DIR/.kernel-build-source && $(cat "$OUT_DIR/.kernel-build-source") != "$output_identity" ]]; then
     kernel_entry_error 'Output directory belongs to another source worktree or mode; choose a different --out-dir.'
   fi
-  printf 'Device: %s\nMode: %s\nDefconfig: %s\nToolchain: %s\nJobs: %s\nPack: %s\nOutput: %s\nImage: %s/arch/arm64/boot/Image\n' \
-    "$BUILD_SOC" "$MODE" "$BUILD_DEFCONFIG" "$TOOLCHAIN_DIR" "$JOBS" "$PACK" "$OUT_DIR" "$OUT_DIR"
+  printf 'Device: %s\nMode: %s\nDefconfig: %s\nToolchain: %s (%s)\nJobs: %s\nPack: %s\nBootImg: %s\nOutput: %s\nImage: %s/arch/arm64/boot/Image\n' \
+    "$BUILD_SOC" "$MODE" "$BUILD_DEFCONFIG" "$TOOLCHAIN_DIR" "$BUILD_CLANG" "$JOBS" "$PACK" "$BOOT_IMG" "$OUT_DIR" "$OUT_DIR"
   if [[ $PACK == 1 ]]; then printf 'AnyKernel3: %s\nZip directory: %s\n' "$ANYKERNEL_DIR" "$OUT_DIR"; fi
   "$clang_bin/clang" --version
   "$clang_bin/ld.lld" --version
@@ -143,13 +159,16 @@ PYPATH
   printf '%s\n' "$output_identity" > "$OUT_DIR/.kernel-build-source"
   printf '%s\n' "$MODE" > "$state"
 }
-kernel_publish_zip() {
-  local zip=$1
+kernel_publish_artifact() {
+  local artifact=$1
   if [[ -n ${CI_ARTIFACT_DIR:-} ]]; then
     mkdir -p "$CI_ARTIFACT_DIR"
-    if [[ $(realpath -m -- "$zip") != "$(realpath -m -- "$CI_ARTIFACT_DIR/$(basename -- "$zip")")" ]]; then
-      cp -f -- "$zip" "$CI_ARTIFACT_DIR/"
+    if [[ $(realpath -m -- "$artifact") != "$(realpath -m -- "$CI_ARTIFACT_DIR/$(basename -- "$artifact")")" ]]; then
+      cp -f -- "$artifact" "$CI_ARTIFACT_DIR/"
     fi
-    printf 'CI artifact: %s/%s\n' "$CI_ARTIFACT_DIR" "$(basename -- "$zip")"
+    printf 'CI artifact: %s/%s\n' "$CI_ARTIFACT_DIR" "$(basename -- "$artifact")"
   fi
+}
+kernel_publish_zip() {
+  kernel_publish_artifact "$1"
 }

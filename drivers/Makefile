@@ -9,7 +9,6 @@
 obj-y				+= irqchip/
 obj-y				+= bus/
 
-obj-$(CONFIG_REKERNEL)		+= rekernel/
 
 obj-$(CONFIG_GENERIC_PHY)	+= phy/
 

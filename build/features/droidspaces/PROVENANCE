@@ -1,0 +1,6 @@
+Source: https://github.com/WildKernels/kernel_patches (common/droidspaces/fix_sysvipc_kabi_6_7_8.patch)
+Repo pin: 5a5d5d834706497bf60aa4ba77742727cb64cf14
+Patch commit: 769a5cfdc17b98d8e0bd491d45f5651180e42196 (nullptr-t-oss)
+
+Vendored locally to keep CONFIG_SYSVIPC=y KABI-compatible in struct task_struct
+without cloning WildKernels at build time.
