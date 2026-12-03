@@ -3,12 +3,13 @@
  * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal offset driver.
  *
  * Dynamically attaches a kretprobe to sec_battery.ko's exported
- * sec_bat_get_temperature() symbol when vendor_dlkm loads, without modifying
- * vendor_dlkm.img or breaking on official Samsung security patch updates.
+ * sec_bat_get_temperature() symbol without modifying vendor_dlkm.img or breaking
+ * on official Samsung security patch updates.
  *
- * Default is ENABLED (1) at boot so every ROM user gets thermal fast-charge relief
- * out of the box. Root-only control node /proc/yucca_fast_charge ("1" = attach,
- * "0" = dynamically unregister/detach kretprobe) is managed by activated YuccaSettings.
+ * Default is UNLOADED / DISABLED (0) at boot: no kretprobe is attached until an
+ * activated YuccaSettings explicitly writes "1" to the root-only control node
+ * /proc/yucca_fast_charge (0600). Writing "0" dynamically unregisters/detaches
+ * the kretprobe at runtime, restoring stock Samsung battery thermal behavior.
  * Safety ceiling: temperatures >= 45.0 C (450) are always reported unmodified.
  */
 
@@ -35,7 +36,7 @@
 #define YUCCA_FC_CLAMP_VALUE     260  /* 26.0 C */
 #define YUCCA_FC_SAFETY_CEILING  450  /* >= 45.0 C -> always report real temp */
 
-static atomic_t yucca_fc_enabled = ATOMIC_INIT(1);
+static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
 
 #ifdef CONFIG_KRETPROBES
 static DEFINE_MUTEX(yucca_fc_lock);
@@ -200,7 +201,7 @@ static int __init yucca_fast_charge_init(void)
 	if (atomic_read(&yucca_fc_enabled))
 		schedule_work(&yucca_fc_attach_work);
 #endif
-	pr_info("yucca_fast_charge: initialized (default=1, safety_ceiling=%d.%dC)\n",
+	pr_info("yucca_fast_charge: initialized (default=0, unloaded; gated by YuccaSettings, safety_ceiling=%d.%dC)\n",
 		YUCCA_FC_SAFETY_CEILING / 10, YUCCA_FC_SAFETY_CEILING % 10);
 	return 0;
 }
