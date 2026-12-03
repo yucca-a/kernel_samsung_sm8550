@@ -15,7 +15,7 @@
 - **KernelSU LKM**：保留 `KPROBES` / `KRETPROBES` / `KALLSYMS`，不内置 Root，刷入后配合官方 KernelSU 管理器使用。
 - **Re:Kernel 11.6**：Generic Netlink 通信，配合墓碑/冻结器使用。
 - **Baseband-guard**：基带分区写保护。
-- **快充温度 Hook**：`/proc/yucca_fast_charge`（默认 `0` 关闭，写入 `1` 开启，超过 `45.0°C` 自动直通真实温度）。
+- **快充温度 Hook**：`/proc/yucca_fast_charge`（默认 `1` 开启，写入 `0` 动态卸载，超过 `45.0°C` 自动直通真实温度）。
 - **NTSync**：`/dev/ntsync`。
 - **Droidspaces 容器**：`SYSVIPC`、`POSIX_MQUEUE`、`IPC_NS`、`PID_NS`、`DEVTMPFS`。
 - **网络与文件系统**：默认 `FQ + BBR`、`IPv6 NAT`、`ipset`（含 `xt_set`）、`xt_HL`、`NTFS3`、`TMPFS` ACL / xattr / inode64。

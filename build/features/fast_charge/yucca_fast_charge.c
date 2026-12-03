@@ -6,8 +6,9 @@
  * sec_bat_get_temperature() symbol when vendor_dlkm loads, without modifying
  * vendor_dlkm.img or breaking on official Samsung security patch updates.
  *
- * Control interface: /proc/yucca_fast_charge ("1" = enable, "0" = disable).
- * Default is disabled (0); controlled by YuccaSettings.
+ * Default is ENABLED (1) at boot so every ROM user gets thermal fast-charge relief
+ * out of the box. Root-only control node /proc/yucca_fast_charge ("1" = attach,
+ * "0" = dynamically unregister/detach kretprobe) is managed by activated YuccaSettings.
  * Safety ceiling: temperatures >= 45.0 C (450) are always reported unmodified.
  */
 
@@ -34,7 +35,7 @@
 #define YUCCA_FC_CLAMP_VALUE     260  /* 26.0 C */
 #define YUCCA_FC_SAFETY_CEILING  450  /* >= 45.0 C -> always report real temp */
 
-static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
+static atomic_t yucca_fc_enabled = ATOMIC_INIT(1);
 
 #ifdef CONFIG_KRETPROBES
 static DEFINE_MUTEX(yucca_fc_lock);
@@ -62,29 +63,51 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 	return 0;
 }
 
-static struct kretprobe yucca_fc_krp = {
-	.kp.symbol_name = YUCCA_FC_TARGET_SYM,
-	.handler = yucca_fc_ret_handler,
-	.maxactive = 16,
-};
+static struct kretprobe yucca_fc_krp;
 
-static void yucca_fc_attach_fn(struct work_struct *work)
+/* Must be called with yucca_fc_lock held. */
+static int yucca_fc_attach_locked(void)
 {
 	int ret;
 
-	mutex_lock(&yucca_fc_lock);
-	if (!yucca_fc_probed) {
-		yucca_fc_krp.kp.addr = NULL;
-		ret = register_kretprobe(&yucca_fc_krp);
-		if (ret == 0) {
-			yucca_fc_probed = true;
-			pr_info("yucca_fast_charge: attached kretprobe to %s\n",
-				YUCCA_FC_TARGET_SYM);
-		} else if (ret != -ENOENT) {
-			pr_warn("yucca_fast_charge: kretprobe %s failed (%d)\n",
-				YUCCA_FC_TARGET_SYM, ret);
-		}
+	if (yucca_fc_probed)
+		return 0;
+
+	/* Reset kretprobe struct cleanly before every (re-)registration. */
+	memset(&yucca_fc_krp, 0, sizeof(yucca_fc_krp));
+	yucca_fc_krp.kp.symbol_name = YUCCA_FC_TARGET_SYM;
+	yucca_fc_krp.handler = yucca_fc_ret_handler;
+	yucca_fc_krp.maxactive = 16;
+
+	ret = register_kretprobe(&yucca_fc_krp);
+	if (ret == 0) {
+		yucca_fc_probed = true;
+		pr_info("yucca_fast_charge: attached kretprobe to %s\n",
+			YUCCA_FC_TARGET_SYM);
+	} else if (ret != -ENOENT) {
+		pr_warn("yucca_fast_charge: kretprobe %s failed (%d)\n",
+			YUCCA_FC_TARGET_SYM, ret);
 	}
+	return ret;
+}
+
+/* Must be called with yucca_fc_lock held. */
+static void yucca_fc_detach_locked(void)
+{
+	if (!yucca_fc_probed)
+		return;
+
+	unregister_kretprobe(&yucca_fc_krp);
+	yucca_fc_probed = false;
+	pr_info("yucca_fast_charge: detached kretprobe from %s\n",
+		YUCCA_FC_TARGET_SYM);
+}
+
+static void yucca_fc_attach_fn(struct work_struct *work)
+{
+	mutex_lock(&yucca_fc_lock);
+	if (atomic_read(&yucca_fc_enabled))
+		yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 }
 
@@ -99,16 +122,12 @@ static int yucca_fc_module_cb(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	if (action == MODULE_STATE_LIVE) {
-		schedule_work(&yucca_fc_attach_work);
+		if (atomic_read(&yucca_fc_enabled))
+			schedule_work(&yucca_fc_attach_work);
 	} else if (action == MODULE_STATE_GOING) {
 		cancel_work_sync(&yucca_fc_attach_work);
 		mutex_lock(&yucca_fc_lock);
-		if (yucca_fc_probed) {
-			unregister_kretprobe(&yucca_fc_krp);
-			yucca_fc_probed = false;
-			pr_info("yucca_fast_charge: detached kretprobe from %s\n",
-				YUCCA_FC_TARGET_SYM);
-		}
+		yucca_fc_detach_locked();
 		mutex_unlock(&yucca_fc_lock);
 	}
 	return NOTIFY_OK;
@@ -145,6 +164,19 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 
 	val = (kbuf[0] == '1') ? 1 : 0;
 	atomic_set(&yucca_fc_enabled, val);
+
+#ifdef CONFIG_KRETPROBES
+	if (val) {
+		mutex_lock(&yucca_fc_lock);
+		yucca_fc_attach_locked();
+		mutex_unlock(&yucca_fc_lock);
+	} else {
+		cancel_work_sync(&yucca_fc_attach_work);
+		mutex_lock(&yucca_fc_lock);
+		yucca_fc_detach_locked();
+		mutex_unlock(&yucca_fc_lock);
+	}
+#endif
 	pr_info("yucca_fast_charge: enabled=%d\n", val);
 	return count;
 }
@@ -159,15 +191,16 @@ static const struct proc_ops yucca_fc_proc_ops = {
 
 static int __init yucca_fast_charge_init(void)
 {
-	if (!proc_create(YUCCA_FC_PROC_NAME, 0666, NULL, &yucca_fc_proc_ops))
+	if (!proc_create(YUCCA_FC_PROC_NAME, 0600, NULL, &yucca_fc_proc_ops))
 		pr_warn("yucca_fast_charge: failed to create /proc/%s\n",
 			YUCCA_FC_PROC_NAME);
 
 #ifdef CONFIG_KRETPROBES
 	register_module_notifier(&yucca_fc_nb);
-	schedule_work(&yucca_fc_attach_work);
+	if (atomic_read(&yucca_fc_enabled))
+		schedule_work(&yucca_fc_attach_work);
 #endif
-	pr_info("yucca_fast_charge: initialized (default=0, safety_ceiling=%d.%dC)\n",
+	pr_info("yucca_fast_charge: initialized (default=1, safety_ceiling=%d.%dC)\n",
 		YUCCA_FC_SAFETY_CEILING / 10, YUCCA_FC_SAFETY_CEILING % 10);
 	return 0;
 }
