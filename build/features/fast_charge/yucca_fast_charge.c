@@ -1,26 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal offset driver.
+ * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver.
  *
- * Dynamically attaches a kretprobe to sec_battery.ko's exported
- * sec_bat_get_temperature() symbol without modifying vendor_dlkm.img or breaking
- * on official Samsung security patch updates.
+ * Dynamically attaches two runtime probes to Samsung's stock sec_battery.ko
+ * without modifying vendor_dlkm.img or depending on firmware-specific struct offsets:
+ *   1. kretprobe on sec_bat_get_temperature(): smooth cliff-free relief (-4.5 C
+ *      plateau, tapering linearly from 46.0 C down to 0 at 58.0 C) across battery,
+ *      charger IC (chg_temp), and direct-charger IC (dchg_temp) thermistors.
+ *   2. kprobe on sec_bat_store_attrs() for sysfs attribute "lrp": smooth cliff-free
+ *      relief (-6.0 C plateau, tapering linearly from 45.0 C down to 0 at 53.0 C)
+ *      on SSRM/SDHMS skin LRP updates so 30W-45W PPS Direct Charging stays stable
+ *      without D/C <-> S/C fallback oscillation.
  *
  * Strictly bound to YuccaSettings hardware-locked Ed25519 activation:
- *   - Default is UNLOADED / DISABLED (0) at boot: no kretprobe is attached.
+ *   - Default is UNLOADED / DISABLED (0) at boot: no probes are attached.
  *   - Enabling requires writing a valid device-bound YLIC1-... activation code
- *     to the root-only control node /proc/yucca_fast_charge (0600). The kernel
- *     computes the immutable hardware serial from /sys/devices/soc0/serial_number,
- *     /sys/devices/soc0/soc_id, and androidboot.em.did, and strictly verifies
- *     the Ed25519 signature against the embedded public key before attaching.
- *   - Writing "0" dynamically unregisters/detaches the kretprobe at runtime,
- *     restoring stock Samsung battery thermal behavior.
- *   - Safety ceiling: temperatures >= 45.0 C (450) are always reported unmodified.
+ *     to the root-only control node /proc/yucca_fast_charge (0600).
+ *   - Writing "0" dynamically unregisters/detaches all probes at runtime.
  */
 
 #ifdef __KERNEL__
 #include <linux/atomic.h>
 #include <linux/bootconfig.h>
+#include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -40,12 +42,35 @@
 #define YUCCA_FC_PROC_NAME       "yucca_fast_charge"
 #define YUCCA_FC_TARGET_MOD      "sec_battery"
 #define YUCCA_FC_TARGET_SYM      "sec_bat_get_temperature"
+#define YUCCA_FC_LRP_SYM         "sec_bat_store_attrs"
 
-/* Values are in tenths of a degree Celsius (Samsung sec_battery convention). */
-#define YUCCA_FC_TEMP_OFFSET     32   /* -3.2 C thermal step-down relief */
-#define YUCCA_FC_CLAMP_THRESHOLD 291  /* < 29.1 C -> clamp to 26.0 C */
-#define YUCCA_FC_CLAMP_VALUE     260  /* 26.0 C */
-#define YUCCA_FC_SAFETY_CEILING  450  /* >= 45.0 C -> always report real temp */
+/*
+ * All temperatures are in tenths of a degree Celsius (Samsung sec_battery convention).
+ * Both curves are strictly continuous and monotonic (zero hard cliffs) to eliminate
+ * thermal-hysteresis pumping and D/C <-> S/C wattage oscillation.
+ *
+ * 1) Thermistor curve (bat_temp / chg_temp / dchg_temp):
+ *    <= 26.0 C           : unmodified (preserves cold-weather battery protection)
+ *    26.0 C .. 30.5 C    : smooth clamp at 26.0 C
+ *    30.5 C .. 46.0 C    : -4.5 C relief (e.g. 41.0 C -> 36.5 C)
+ *    46.0 C .. 58.0 C    : linear taper from -4.5 C down to 0 C (48.5 C -> 45.0 C)
+ *    >= 58.0 C           : unmodified real temperature (hard IC thermal shutdown intact)
+ *
+ * 2) Skin LRP curve (/sys/class/power_supply/battery/lrp written by SSRM/SDHMS):
+ *    <= 26.0 C           : unmodified
+ *    26.0 C .. 32.0 C    : smooth clamp at 26.0 C
+ *    32.0 C .. 45.0 C    : -6.0 C relief (e.g. 42.5 C -> 36.5 C, sustains 30W+ D/C)
+ *    45.0 C .. 53.0 C    : linear taper from -6.0 C down to 0 C (47.0 C -> 42.5 C)
+ *    >= 53.0 C           : unmodified real LRP temperature
+ */
+#define YUCCA_FC_CLAMP_FLOOR     260  /* 26.0 C */
+#define YUCCA_FC_TEMP_OFFSET     45   /* -4.5 C thermistor relief */
+#define YUCCA_FC_TEMP_TAPER_LO   460  /* 46.0 C: start linear taper */
+#define YUCCA_FC_TEMP_TAPER_HI   580  /* 58.0 C: 0 offset (100% real) */
+
+#define YUCCA_FC_LRP_OFFSET      60   /* -6.0 C SSRM LRP relief */
+#define YUCCA_FC_LRP_TAPER_LO    450  /* 45.0 C: start linear taper */
+#define YUCCA_FC_LRP_TAPER_HI    530  /* 53.0 C: 0 offset (100% real) */
 
 #define YUCCA_FC_HW_DOMAIN       "yucca-hw-v1:"
 #define YUCCA_FC_LIC_DOMAIN      "YUCCA-LIC-V1:"
@@ -950,6 +975,108 @@ static bool yucca_fc_parse_cmdline_key(const char *cmdline, const char *key,
 	return false;
 }
 
+static int yucca_fc_map_smooth(int temp, int offset, int taper_lo, int taper_hi)
+{
+	int rel;
+
+	if (temp <= YUCCA_FC_CLAMP_FLOOR || temp >= taper_hi)
+		return temp;
+	if (temp <= YUCCA_FC_CLAMP_FLOOR + offset)
+		return YUCCA_FC_CLAMP_FLOOR;
+	if (temp <= taper_lo)
+		return temp - offset;
+
+	rel = (offset * (taper_hi - temp)) / (taper_hi - taper_lo);
+	return temp - rel;
+}
+
+static int yucca_fc_map_therm_temp(int temp)
+{
+	return yucca_fc_map_smooth(temp, YUCCA_FC_TEMP_OFFSET,
+				   YUCCA_FC_TEMP_TAPER_LO, YUCCA_FC_TEMP_TAPER_HI);
+}
+
+static int yucca_fc_map_lrp_temp(int temp)
+{
+	return yucca_fc_map_smooth(temp, YUCCA_FC_LRP_OFFSET,
+				   YUCCA_FC_LRP_TAPER_LO, YUCCA_FC_LRP_TAPER_HI);
+}
+
+/*
+ * Rewrite an in-place mutable sysfs write buffer (owned by kernfs_fop_write_iter)
+ * containing an ASCII decimal LRP temperature (tenths of C). Keeps buffer length
+ * `count` unchanged so sysfs returns the full byte count to SSRM/SDHMS.
+ */
+static bool yucca_fc_rewrite_lrp_buf(char *buf, size_t count)
+{
+	size_t i = 0, digits = 0;
+	bool neg = false;
+	int val = 0, adj;
+	char tmp[16];
+	size_t n = 0;
+
+	if (!buf || count == 0 || count > 32)
+		return false;
+
+	while (i < count && yucca_is_ascii_space(buf[i]))
+		i++;
+	if (i < count && (buf[i] == '+' || buf[i] == '-')) {
+		neg = (buf[i] == '-');
+		i++;
+	}
+	while (i < count && buf[i] >= '0' && buf[i] <= '9') {
+		if (digits >= 6)
+			return false;
+		val = val * 10 + (buf[i] - '0');
+		digits++;
+		i++;
+	}
+	if (digits == 0)
+		return false;
+	while (i < count && (yucca_is_ascii_space(buf[i]) || buf[i] == '\0'))
+		i++;
+	if (i != count)
+		return false;
+
+	if (neg)
+		val = -val;
+	if (val <= YUCCA_FC_CLAMP_FLOOR || val >= YUCCA_FC_LRP_TAPER_HI)
+		return false;
+
+	adj = yucca_fc_map_lrp_temp(val);
+	if (adj == val || adj < 0)
+		return false;
+
+	/* Format positive integer adj into tmp without snprintf dependency. */
+	{
+		char rev[12];
+		size_t r = 0;
+		int v = adj;
+
+		if (v == 0) {
+			rev[r++] = '0';
+		} else {
+			while (v > 0 && r < sizeof(rev)) {
+				rev[r++] = (char)('0' + (v % 10));
+				v /= 10;
+			}
+		}
+		while (r > 0)
+			tmp[n++] = rev[--r];
+	}
+
+	if (n > count)
+		return false;
+
+	memcpy(buf, tmp, n);
+	if (n < count) {
+		buf[n] = '\n';
+		if (n + 1 < count)
+			memset(buf + n + 1, '\0', count - n - 1);
+	}
+	return true;
+}
+
 #ifdef __KERNEL__
 
 static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
@@ -1020,53 +1147,89 @@ static size_t yucca_fc_read_sysfs_trimmed(const char *path, char *buf, size_t ca
 #ifdef CONFIG_KRETPROBES
 static DEFINE_MUTEX(yucca_fc_lock);
 static bool yucca_fc_probed;
+static bool yucca_fc_lrp_probed;
 
 static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	int temp;
+	int temp, adj;
 
 	if (!atomic_read(&yucca_fc_enabled))
 		return 0;
 
 	temp = (int)regs_return_value(regs);
-	if (temp <= 0 || temp >= YUCCA_FC_SAFETY_CEILING)
+	adj = yucca_fc_map_therm_temp(temp);
+	if (adj == temp)
 		return 0;
 
-	if (temp < YUCCA_FC_CLAMP_THRESHOLD)
-		temp = YUCCA_FC_CLAMP_VALUE;
-	else
-		temp -= YUCCA_FC_TEMP_OFFSET;
-
 #ifdef CONFIG_ARM64
-	regs->regs[0] = (u64)(s64)temp;
+	regs->regs[0] = (u64)(s64)adj;
+#endif
+	return 0;
+}
+
+static int yucca_fc_lrp_pre_handler(struct kprobe *p, struct pt_regs *regs)
+{
+#ifdef CONFIG_ARM64
+	const struct device_attribute *attr;
+	char *buf;
+	size_t count;
+
+	if (!atomic_read(&yucca_fc_enabled))
+		return 0;
+
+	attr = (const struct device_attribute *)regs->regs[1];
+	if (!attr || !attr->attr.name || strcmp(attr->attr.name, "lrp") != 0)
+		return 0;
+
+	buf = (char *)regs->regs[2];
+	count = (size_t)regs->regs[3];
+	yucca_fc_rewrite_lrp_buf(buf, count);
 #endif
 	return 0;
 }
 
 static struct kretprobe yucca_fc_krp;
+static struct kprobe yucca_fc_lrp_kp;
 
 /* Must be called with yucca_fc_lock held. */
 static int yucca_fc_attach_locked(void)
 {
-	int ret;
+	int ret = 0;
 
-	if (yucca_fc_probed)
-		return 0;
+	if (!yucca_fc_probed) {
+		/* Reset kretprobe struct cleanly before every (re-)registration. */
+		memset(&yucca_fc_krp, 0, sizeof(yucca_fc_krp));
+		yucca_fc_krp.kp.symbol_name = YUCCA_FC_TARGET_SYM;
+		yucca_fc_krp.handler = yucca_fc_ret_handler;
+		yucca_fc_krp.maxactive = 16;
 
-	/* Reset kretprobe struct cleanly before every (re-)registration. */
-	memset(&yucca_fc_krp, 0, sizeof(yucca_fc_krp));
-	yucca_fc_krp.kp.symbol_name = YUCCA_FC_TARGET_SYM;
-	yucca_fc_krp.handler = yucca_fc_ret_handler;
-	yucca_fc_krp.maxactive = 16;
+		ret = register_kretprobe(&yucca_fc_krp);
+		if (ret == 0) {
+			yucca_fc_probed = true;
+			pr_info("yucca_fast_charge: attached kretprobe to %s\n",
+				YUCCA_FC_TARGET_SYM);
+		} else if (ret != -ENOENT) {
+			pr_warn("yucca_fast_charge: kretprobe %s failed (%d)\n",
+				YUCCA_FC_TARGET_SYM, ret);
+		}
+	}
 
-	ret = register_kretprobe(&yucca_fc_krp);
-	if (ret == 0) {
-		yucca_fc_probed = true;
-		pr_info("yucca_fast_charge: attached kretprobe to %s\n",
-			YUCCA_FC_TARGET_SYM);
-	} else if (ret != -ENOENT) {
-		pr_warn("yucca_fast_charge: kretprobe %s failed (%d)\n",
-			YUCCA_FC_TARGET_SYM, ret);
+	if (!yucca_fc_lrp_probed) {
+		int lrp_ret;
+
+		memset(&yucca_fc_lrp_kp, 0, sizeof(yucca_fc_lrp_kp));
+		yucca_fc_lrp_kp.symbol_name = YUCCA_FC_LRP_SYM;
+		yucca_fc_lrp_kp.pre_handler = yucca_fc_lrp_pre_handler;
+
+		lrp_ret = register_kprobe(&yucca_fc_lrp_kp);
+		if (lrp_ret == 0) {
+			yucca_fc_lrp_probed = true;
+			pr_info("yucca_fast_charge: attached LRP kprobe to %s\n",
+				YUCCA_FC_LRP_SYM);
+		} else if (lrp_ret != -ENOENT) {
+			pr_warn("yucca_fast_charge: LRP kprobe %s failed (%d)\n",
+				YUCCA_FC_LRP_SYM, lrp_ret);
+		}
 	}
 	return ret;
 }
@@ -1074,13 +1237,18 @@ static int yucca_fc_attach_locked(void)
 /* Must be called with yucca_fc_lock held. */
 static void yucca_fc_detach_locked(void)
 {
-	if (!yucca_fc_probed)
-		return;
-
-	unregister_kretprobe(&yucca_fc_krp);
-	yucca_fc_probed = false;
-	pr_info("yucca_fast_charge: detached kretprobe from %s\n",
-		YUCCA_FC_TARGET_SYM);
+	if (yucca_fc_lrp_probed) {
+		unregister_kprobe(&yucca_fc_lrp_kp);
+		yucca_fc_lrp_probed = false;
+		pr_info("yucca_fast_charge: detached LRP kprobe from %s\n",
+			YUCCA_FC_LRP_SYM);
+	}
+	if (yucca_fc_probed) {
+		unregister_kretprobe(&yucca_fc_krp);
+		yucca_fc_probed = false;
+		pr_info("yucca_fast_charge: detached kretprobe from %s\n",
+			YUCCA_FC_TARGET_SYM);
+	}
 }
 
 static void yucca_fc_attach_fn(struct work_struct *work)
@@ -1219,8 +1387,11 @@ static int __init yucca_fast_charge_init(void)
 #ifdef CONFIG_KRETPROBES
 	register_module_notifier(&yucca_fc_nb);
 #endif
-	pr_info("yucca_fast_charge: initialized (default=0, unloaded; Ed25519 hardware license required, safety_ceiling=%d.%dC)\n",
-		YUCCA_FC_SAFETY_CEILING / 10, YUCCA_FC_SAFETY_CEILING % 10);
+	pr_info("yucca_fast_charge: initialized (default=0, unloaded; Ed25519 hardware license required, smooth therm=-%d.%dC/%d.%dC + lrp=-%d.%dC/%d.%dC)\n",
+		YUCCA_FC_TEMP_OFFSET / 10, YUCCA_FC_TEMP_OFFSET % 10,
+		YUCCA_FC_TEMP_TAPER_HI / 10, YUCCA_FC_TEMP_TAPER_HI % 10,
+		YUCCA_FC_LRP_OFFSET / 10, YUCCA_FC_LRP_OFFSET % 10,
+		YUCCA_FC_LRP_TAPER_HI / 10, YUCCA_FC_LRP_TAPER_HI % 10);
 	return 0;
 }
 
