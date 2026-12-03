@@ -68,15 +68,43 @@ jobs:
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 4G
+          BUILD_DM3Q_MODULES: "1"
         run: |
           ./build.sh lkm --pack --jobs "$(nproc)" --check
           ./build.sh lkm --pack --jobs "$(nproc)"
+
+      - name: Checkout S23 platform interfaces
+        uses: actions/checkout@v4
+        with:
+          repository: WildKernels/Samsung_Kernels
+          ref: 2dae56322ade980b7202312d4fd9f90b989df5f9
+          path: s23
+          sparse-checkout: |
+            kernel_platform/msm-kernel
+            vendor/qcom/opensource/wlan/platform
+            vendor/qcom/opensource/dataipa
+            vendor/qcom/opensource/securemsm-kernel
+
+      - name: Checkout S24 WLAN sources
+        uses: actions/checkout@v4
+        with:
+          repository: WildKernels/Samsung_Kernels
+          ref: d4f51dbc66e834d38ed59916b5bd9a6c5edbf25c
+          path: s24
+          sparse-checkout: vendor/qcom/opensource/wlan
+
+      - name: Build and verify dm3q radio modules
+        working-directory: source
+        run: |
+          curl -fLsS --retry 3 -o "$RUNNER_TEMP/vendor.tsv" https://github.com/yucca-a/kernel_samsung_sm8550/releases/download/dm3q-vendor-abi-v1/dm3q-vendor-exports.tsv
+          echo "29e791110b3b490e53d5b8d668ec5b4dc8af6dcd82d75a76d5c9ff0692086417  $RUNNER_TEMP/vendor.tsv" | sha256sum -c -
+          bash build/dm3q-airdrop/probe.sh out/lkm ../s23 ../s24 "$RUNNER_TEMP/vendor.tsv" "$RUNNER_TEMP/dm3q-build" ../toolchain_samsung_sm8550/kernel_platform/prebuilts
 
       - name: Compute SHA-256 Checksums
         working-directory: source/out/lkm
         run: |
           cp -f arch/arm64/boot/Image Image
-          sha256sum SM8550_LKM_*.zip SM8550_LKM_*_boot.img Image > SHA256SUMS
+          sha256sum SM8550_LKM_*.zip SM8550_LKM_*_boot.img Image airdrop-modules.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload Build Artifacts
@@ -88,6 +116,7 @@ jobs:
             source/out/lkm/arch/arm64/boot/Image
             source/out/lkm/SM8550_LKM_*.zip
             source/out/lkm/SM8550_LKM_*_boot.img
+            source/out/lkm/airdrop-modules.tar.gz
             source/out/lkm/SHA256SUMS
 
       - name: Publish GitHub Release (optional)
@@ -99,15 +128,17 @@ jobs:
           REL="$(cat out/lkm/include/config/kernel.release)"
           SHORT="$(git rev-parse --short=7 HEAD)"
           TAG="sm8550-lkm-${REL%%-*}-${SHORT}"
+          release_flags=()
+          if [[ "$GITHUB_REF_NAME" != main ]]; then release_flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" \
-            out/lkm/Image \
+            out/lkm/Image out/lkm/airdrop-modules.tar.gz \
             out/lkm/SM8550_LKM_*.zip \
             out/lkm/SM8550_LKM_*_boot.img \
             out/lkm/SHA256SUMS \
-            --title "SM8550 LKM ${REL}" \
+            --target "$GITHUB_SHA" "${release_flags[@]}" --title "SM8550 LKM ${REL}" \
             --notes-file out/lkm/SHA256SUMS || \
           gh release upload "$TAG" \
-            out/lkm/Image \
+            out/lkm/Image out/lkm/airdrop-modules.tar.gz \
             out/lkm/SM8550_LKM_*.zip \
             out/lkm/SM8550_LKM_*_boot.img \
             out/lkm/SHA256SUMS \

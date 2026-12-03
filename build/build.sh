@@ -138,6 +138,12 @@ python3 -c 'import sys; d=open(sys.argv[1],"rb").read(64); sys.exit(0 if len(d)>
 REL="$(cat "$OUT/include/config/kernel.release")"
 echo "    Image: $(stat -c%s "$IMG") bytes   release: $REL"
 
+if [[ ${BUILD_DM3Q_MODULES:-0} == 1 ]]; then
+  original=$(sha256sum "$IMG" "$OUT/.config")
+  make -j"$JOBS" O="$OUT" "${MAKE_ARGS[@]}" modules
+  sha256sum --check <<< "$original"
+fi
+
 # ---- pack AnyKernel3 ZIP (optional) ----
 if [ "${PACK:-0}" = "1" ]; then
   [ -d "$ANYKERNEL_DIR" ] || { echo "ERROR: ANYKERNEL_DIR not found: $ANYKERNEL_DIR" >&2; exit 1; }

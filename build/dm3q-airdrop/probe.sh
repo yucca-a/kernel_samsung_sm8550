@@ -5,7 +5,7 @@
 # Inputs are explicit so this probe never changes the common kernel configuration or release files.
 set -euo pipefail
 if [[ $# != 6 ]]; then
-    echo "usage: $0 KERNEL_OUT S23_TREE S24_TREE VENDOR_KO_DIR STAGE TOOLCHAIN_PREBUILTS" >&2
+    echo "usage: $0 KERNEL_OUT S23_TREE S24_TREE VENDOR_EXPORTS_TSV STAGE TOOLCHAIN_PREBUILTS" >&2
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +13,7 @@ kernel=$(cd "$here/../.." && pwd)
 out=$(realpath "$1")
 s23=$(realpath "$2")
 s24=$(realpath "$3")
-providers=$(realpath "$4")
+vendor_exports=$(realpath "$4")
 stage=$(realpath -m "$5")
 toolchain=$(realpath "$6")
 [[ -s "$out/Module.symvers" && -s "$out/vmlinux" && -s "$out/arch/arm64/boot/Image" ]] || {
@@ -37,8 +37,37 @@ for header in net/{cfg80211,mac80211,regulatory}.h uapi/linux/nl80211.h linux/ie
     mkdir -p "$stage/include/$(dirname "$header")"
     ln -s "$headers/$header" "$stage/include/$header"
 done
-(cd "$providers" && python3 "$here/provider_exports.py") > "$stage/vendor.symvers"
-test -s "$stage/vendor.symvers"
+sdk="$s23/kernel_platform/msm-kernel"
+sdk_out="$stage/vendor-sdk"
+mkdir -p "$sdk_out" "$stage/yucca/wlan"
+(cd "$sdk" && KCONFIG_CONFIG="$sdk_out/.config" scripts/kconfig/merge_config.sh -m -O "$sdk_out" \
+    arch/arm64/configs/gki_defconfig arch/arm64/configs/vendor/kalama_GKI.config \
+    lego.config arch/arm64/configs/vendor/kalama_sec_defconfig)
+vendor_make=(make -C "$sdk" O="$sdk_out" ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=clang HOSTCXX=clang++ -j"${JOBS:-$(nproc)}")
+"${vendor_make[@]}" olddefconfig
+"${vendor_make[@]}" modules_prepare
+platform="$stage/yucca/wlan/platform"
+cp -a "$s23/$donor/platform" "$platform"
+ln -s "$s23/vendor/qcom/opensource/securemsm-kernel" "$stage/yucca/securemsm-kernel"
+(cd "$platform" && patch --batch --fuzz=0 -p1 < "$here/cnss2.patch")
+cat >> "$platform/cnss2/Makefile" <<'KBUILD'
+
+$(addprefix $(obj)/,$(cnss2-y) $(cnss2-m)): private LINUXINCLUDE := $(CNSS_SDK_INCLUDES)
+KBUILD
+inc="-I$sdk/arch/arm64/include -I$sdk_out/arch/arm64/include/generated -I$sdk/include -I$sdk_out/include"
+inc+=" -I$sdk/arch/arm64/include/uapi -I$sdk_out/arch/arm64/include/generated/uapi -I$sdk/include/uapi -I$sdk_out/include/generated/uapi"
+for header in compiler-version kconfig compiler_types; do inc+=" -include $sdk/include/linux/$header.h"; done
+awk '$3 != "cnss2"' "$vendor_exports" > "$stage/retained.symvers"
+make -j"${JOBS:-$(nproc)}" -C "$kernel" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=clang HOSTCXX=clang++ \
+    M="$platform" WLAN_PLATFORM_ROOT="$platform" CONFIG_CNSS_OUT_OF_TREE=y CONFIG_CNSS2=m CONFIG_PCI_MSM=m \
+    CONFIG_CNSS2_QMI=y CONFIG_CNSS_PLAT_IPC_QMI_SVC=m CONFIG_CNSS_HW_SECURE_DISABLE=y CONFIG_CNSS2_SSR_DRIVER_DUMP=y \
+    "CNSS_SDK_INCLUDES=$inc" KCFLAGS=-D__ANDROID_COMMON_KERNEL__ "KBUILD_EXTRA_SYMBOLS=$stage/retained.symvers" modules
+awk '$3=="cnss2"{print $1,$2,$4,$5}' "$vendor_exports" | LC_ALL=C sort > "$stage/expected.exports"
+awk '$3~/\/cnss2\/cnss2$/{print $1,$2,$4,$5}' "$platform/Module.symvers" | LC_ALL=C sort > "$stage/actual.exports"
+test -s "$stage/expected.exports"
+diff -u "$stage/expected.exports" "$stage/actual.exports"
+cat "$stage/retained.symvers" > "$stage/vendor.symvers"
+awk '$3~/\/cnss2\/cnss2$/' "$platform/Module.symvers" >> "$stage/vendor.symvers"
 qca="$stage/qcacld-3.0"
 wonder="$stage/wonder"
 kbuild=(make -C "$kernel" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=clang HOSTCXX=clang++
@@ -53,17 +82,17 @@ radio_flags="-D__ANDROID_COMMON_KERNEL__ -DCONFIG_NL80211_TESTMODE=1"
     KBUILD_EXTRA_SYMBOLS="$stage/vendor.symvers" modules
 "${kbuild[@]}" M="$wonder" KCFLAGS="$radio_flags -I$wonder/include" \
     KBUILD_EXTRA_SYMBOLS="$stage/vendor.symvers $qca/Module.symvers" modules
-for module in "$qca/kiwi_v2.ko" "$wonder/wonder.ko"; do
-    read -r release _ <<< "$(modinfo -F vermagic "$module")"
-    [[ "$release" == "$(cat "$out/include/config/kernel.release")" ]] || exit 1
+package="$stage/package"
+mkdir "$package"
+cp "$platform/cnss2/cnss2.ko" "$qca/kiwi_v2.ko" "$wonder/wonder.ko" "$package/"
+baseline=$(find "$out" -type f -name '*.ko' -print -quit)
+test -n "$baseline"
+expected=$(modinfo -F vermagic "$baseline")
+[[ "${expected%% *}" == "$(cat "$out/include/config/kernel.release")" ]]
+for module in "$package"/*.ko; do
+    [[ "$(modinfo -F vermagic "$module")" == "$expected" ]] || { echo "vermagic mismatch: $module" >&2; exit 1; }
+    llvm-strip --strip-debug "$module"
 done
-
-# Check each recorded import against the built kernel and the staged device ELFs.
-providers_to_keep=()
-for provider in "$providers"/*.ko; do
-    [[ "$(modinfo -F name "$provider")" == kiwi_v2 ]] || providers_to_keep+=("$provider")
-done
-python3 "$kernel/scripts/check_module_imports.py" "$qca/kiwi_v2.ko" --kernel-symvers "$out/Module.symvers" \
-    --provider "${providers_to_keep[@]}" > "$stage/kiwi-imports.tsv"
-python3 "$kernel/scripts/check_module_imports.py" "$wonder/wonder.ko" --kernel-symvers "$out/Module.symvers" \
-    --provider "${providers_to_keep[@]}" "$qca/kiwi_v2.ko" > "$stage/wonder-imports.tsv"
+python3 "$here/check_bundle.py" "$package" "$out/Module.symvers" "$stage/retained.symvers"
+(cd "$out" && sha256sum arch/arm64/boot/Image) | cut -d' ' -f1 > "$package/Image.sha256"
+tar -C "$package" -czf "$out/airdrop-modules.tar.gz" cnss2.ko kiwi_v2.ko wonder.ko imports.tsv Image.sha256
