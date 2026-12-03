@@ -1,0 +1,45 @@
+--- a/cnss2/pci.c
++++ b/cnss2/pci.c
+@@ -6037,7 +6037,16 @@
+ {
+ 	struct cnss_pci_data *pci_priv = dev_get_drvdata(mhi_ctrl->cntrl_dev);
+ 	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
++	struct pci_host_bridge *host = pci_find_host_bridge(pci_priv->pci_dev->bus);
++	u32 speed = link_info->target_link_speed;
++	u32 limit;
+ 	int ret = 0;
++
++	/* Honor the same root-port limit used by the board PCIe controller. */
++	if (host && host->dev.parent &&
++	    !of_property_read_u32(host->dev.parent->of_node,
++				  "qcom,target-link-speed", &limit) && limit)
++		speed = min(speed, limit);
+ 
+ 	cnss_pr_dbg("Setting link speed:0x%x, width:0x%x\n",
+ 		    link_info->target_link_speed,
+@@ -6049,13 +6058,13 @@
+ 	 * current one.
+ 	 */
+ 	ret = cnss_pci_set_max_link_speed(pci_priv, plat_priv->rc_num,
+-					  link_info->target_link_speed);
++					  speed);
+ 	if (ret)
+ 		cnss_pr_err("Failed to set target link speed to 0x%x, err = %d\n",
+ 			    link_info->target_link_speed, ret);
+ 
+ 	ret = cnss_pci_set_link_bandwidth(pci_priv,
+-					  link_info->target_link_speed,
++					  speed,
+ 					  link_info->target_link_width);
+ 
+ 	if (ret) {
+@@ -6063,7 +6072,8 @@
+ 		return ret;
+ 	}
+ 
+-	pci_priv->def_link_speed = link_info->target_link_speed;
++	link_info->target_link_speed = speed;
++	pci_priv->def_link_speed = speed;
+ 	pci_priv->def_link_width = link_info->target_link_width;
+ 
+ 	return 0;
