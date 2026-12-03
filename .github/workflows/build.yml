@@ -75,7 +75,8 @@ jobs:
       - name: Compute SHA-256 Checksums
         working-directory: source/out/lkm
         run: |
-          sha256sum SM8550_LKM_*.zip SM8550_LKM_*_boot.img arch/arm64/boot/Image > SHA256SUMS
+          cp -f arch/arm64/boot/Image Image
+          sha256sum SM8550_LKM_*.zip SM8550_LKM_*_boot.img Image > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload Build Artifacts
@@ -99,12 +100,14 @@ jobs:
           SHORT="$(git rev-parse --short=7 HEAD)"
           TAG="sm8550-lkm-${REL%%-*}-${SHORT}"
           gh release create "$TAG" \
+            out/lkm/Image \
             out/lkm/SM8550_LKM_*.zip \
             out/lkm/SM8550_LKM_*_boot.img \
             out/lkm/SHA256SUMS \
             --title "SM8550 LKM ${REL}" \
             --notes-file out/lkm/SHA256SUMS || \
           gh release upload "$TAG" \
+            out/lkm/Image \
             out/lkm/SM8550_LKM_*.zip \
             out/lkm/SM8550_LKM_*_boot.img \
             out/lkm/SHA256SUMS \
