@@ -1,0 +1,318 @@
+--- a/qcacld-3.0/core/pld/src/pld_pcie.c
++++ b/qcacld-3.0/core/pld/src/pld_pcie.c
+@@ -288,8 +288,7 @@
+  *
+  * Return: void
+  */
+-static void pld_pcie_uevent(struct pci_dev *pdev,
+-			    enum cnss_driver_status status)
++static void pld_pcie_uevent(struct pci_dev *pdev, uint32_t status)
+ {
+ 	struct pld_context *pld_context;
+ 	struct pld_uevent_data data = {0};
+@@ -358,9 +357,6 @@
+ 	case BUS_EVENT_PCI_LINK_DOWN:
+ 		pld_etype = PLD_BUS_EVENT_PCIE_LINK_DOWN;
+ 		break;
+-	case BUS_EVENT_PCI_LINK_RESUME_FAIL:
+-		pld_etype = PLD_BUS_EVENT_PCIE_LINK_RESUME_FAIL;
+-		break;
+ 	default:
+ 		break;
+ 	}
+@@ -1003,7 +999,7 @@
+ 		cnss_reason = CNSS_REASON_LINK_DOWN;
+ 		break;
+ 	case PLD_REASON_FW_ASSERTION_FAIL:
+-		cnss_reason = CNSS_REASON_FW_ASSERTION_FAIL;
++		cnss_reason = CNSS_REASON_DEFAULT;
+ 		break;
+ 	default:
+ 		cnss_reason = CNSS_REASON_DEFAULT;
+--- a/qcacld-3.0/core/pld/src/s23_cnss_compat.h
++++ b/qcacld-3.0/core/pld/src/s23_cnss_compat.h
+@@ -0,0 +1,19 @@
++/* S23 (kalama, older cnss2) compatibility for the S24 qcacld-3.0: newer cnss2 APIs the S23
++ * platform driver does not export are stubbed; the Wonder priv-data hand-off goes through an
++ * exported pointer instead of the S24 cnss2 "vendor-wlan-wonder" component device. */
++#ifndef S23_CNSS_COMPAT_H
++#define S23_CNSS_COMPAT_H
++#include <linux/errno.h>
++#include <linux/types.h>
++struct device;
++extern const void *qca_s23_wonder_priv;
++static inline int cnss_update_time_sync_period(struct device *dev, uint32_t p) { return -EOPNOTSUPP; }
++static inline int cnss_reset_time_sync_period(struct device *dev) { return -EOPNOTSUPP; }
++static inline int cnss_pci_get_iova_info(struct device *dev, u64 *addr, u64 *size) { return -EINVAL; }
++static inline int cnss_get_fw_lpass_shared_mem(struct device *dev, dma_addr_t *iova, size_t *size) { return -EINVAL; }
++static inline bool cnss_ipa_wlan_shared_smmu_supported(struct device *dev) { return false; }
++static inline bool cnss_get_audio_shared_iommu_group_cap(struct device *dev) { return false; }
++static inline bool cnss_audio_is_direct_link_supported(struct device *dev) { return false; }
++static inline int cnss_sysfs_get_pwr_mode_for_rftestmode(void) { return 0; }
++static inline int cnss_set_vendor_wonder_priv_data(const void *priv) { qca_s23_wonder_priv = priv; return 0; }
++#endif
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <wlan_hdd_wondertap.h>
++const void *qca_s23_wonder_priv;
++EXPORT_SYMBOL_GPL(qca_s23_wonder_priv);
+ #include <wlan_hdd_main.h>
+ #include <osif_psoc_sync.h>
+ #include <osif_vdev_sync.h>
+--- a/wonder/main.c
++++ b/wonder/main.c
+@@ -55,141 +55,63 @@
+ 	return false;
+ }
+ 
+-static int wonder_master_bind(struct device *dev)
++/*
++ * S23 port: the S23 (kalama) cnss2 has no "vendor-wlan-wonder" component device and the S23
++ * device tree has no "google,wonder-drv-v1" node, so instead of a DT-matched platform driver
++ * this module binds directly to the Wondertap provider published by the patched
++ * qca_cld3_kiwi_v2 through the exported qca_s23_wonder_priv pointer. Load it after the
++ * Wi-Fi driver has probed.
++ */
++extern const void *qca_s23_wonder_priv;
++static struct wonder_data *s23_wonder;
++
++static int __init wonder_s23_init(void)
+ {
+-	struct wondertap_data *wondertap = dev_get_drvdata(dev);
+-	struct platform_device *wlan_pdev;
+-	struct wondertap_priv *wlan_priv;
++	const struct wondertap_priv *wlan_priv = qca_s23_wonder_priv;
++	struct wondertap_data *wondertap;
+ 	int ret;
+ 
+-	dev_info(dev, "%s(): Binding...\n", __func__);
+-
+-	ret = component_bind_all(dev, NULL);
+-	if (ret)
+-		return ret;
+-
+-	wlan_pdev = of_find_device_by_node(wondertap->wlan_node);
+-	if (!wlan_pdev) {
+-		dev_err(dev, "%s(): Cannot find wlan platform device!\n", __func__);
+-		component_unbind_all(dev, NULL);
++	if (!wlan_priv || !wlan_priv->wonder_ops) {
++		pr_err("wonder: Wondertap provider not registered (is the patched Wi-Fi driver up?)\n");
+ 		return -ENODEV;
+ 	}
+-
+-	wlan_priv = platform_get_drvdata(wlan_pdev);
+-	if (!wlan_priv || !wlan_priv->wonder_ops)
+-		goto err;
+-
++	s23_wonder = wonder_mac80211_init();
++	if (!s23_wonder)
++		return -ENODEV;
++	wondertap = &s23_wonder->wondertap_data;
++	wondertap->ver = WONDER_VERSION_1_6_5;
+ 	if (!wonder_ver_can_support(wlan_priv->ver, wondertap->ver)) {
+-		dev_err(dev, "%s(): wondertap interface version mismatch(%d,%d)!\n",
+-			__func__, wlan_priv->ver, wondertap->ver);
++		pr_err("wonder: wondertap interface version mismatch(%d,%d)\n", wlan_priv->ver, wondertap->ver);
++		ret = -EINVAL;
+ 		goto err;
+ 	}
+-	/* All matched, hook the ops to wondertap interface. */
+ 	wondertap_register_ops(wlan_priv->wonder_ops);
+ 	wondertap->wonder_ops = wlan_priv->wonder_ops;
+ 	wondertap->wifi_ver = wlan_priv->ver;
+-	dev_info(dev, "%s(): Connected to wlan ver %d (cur: wonder ver %d)!\n",
+-		__func__, wlan_priv->ver, wondertap->ver);
++	pr_info("wonder: connected to wlan ver %d (wonder ver %d)\n", wlan_priv->ver, wondertap->ver);
+ 	ret = wondertap_get_capabilities(wondertap, &wondertap->cap);
+ 	if (ret) {
+-		dev_err(dev, "Failed to get wondertap capabilities, error: %d\n", ret);
++		pr_err("wonder: failed to get wondertap capabilities: %d\n", ret);
++		wondertap_unregister_ops(wondertap->wonder_ops);
+ 		goto err;
+ 	}
+-	put_device(&wlan_pdev->dev);
+-	return 0;
++	return wonder_debugfs_init(s23_wonder);
+ err:
+-	dev_err(dev, "%s(): wlan driver data invalid!\n", __func__);
+-	put_device(&wlan_pdev->dev);
+-	component_unbind_all(dev, NULL);
+-	return -EINVAL;
+-}
+-
+-static void wonder_master_unbind(struct device *dev)
+-{
+-	struct wondertap_data *wondertap = dev_get_drvdata(dev);
+-
+-	dev_info(dev, "%s(): Unbinding...\n", __func__);
+-
+-	wondertap_unregister_ops(wondertap->wonder_ops);
+-	component_unbind_all(dev, NULL);
+-}
+-
+-static const struct component_master_ops wonder_comp_ops = {
+-	.bind = wonder_master_bind,
+-	.unbind = wonder_master_unbind,
+-};
+-
+-static int wonder_compare_dev(struct device *dev, void *data)
+-{
+-	return (dev->of_node == data);
+-}
+-
+-static int wonder_probe(struct platform_device *pdev)
+-{
+-	struct wonder_data *wonder;
+-	struct wondertap_data *wondertap;
+-	struct component_match *match = NULL;
+-	struct device_node *provider_node;
+-	int ret;
+-
+-	dev_info(&pdev->dev, "%s(): probe\n", __func__);
+-	wonder = wonder_mac80211_init();
+-	if (!wonder)
+-		return -ENODEV;
+-
+-	wondertap = &wonder->wondertap_data;
+-	provider_node = of_parse_phandle(pdev->dev.of_node, "wondertap-provider", 0);
+-	if (!provider_node) {
+-		dev_err(&pdev->dev, "%s(): Missing 'wondertap-provider' in DTS\n", __func__);
+-		return -ENODEV;
+-	}
+-	wondertap->wlan_node = provider_node;
+-	/* Assign wondertap interface version will be used in the match process. */
+-	wondertap->ver = WONDER_VERSION_1_6_5;
+-	platform_set_drvdata(pdev, wondertap);
+-	component_match_add_release(&pdev->dev, &match, NULL,
+-							wonder_compare_dev, provider_node);
+-
+-	of_node_put(provider_node);
+-	ret = component_master_add_with_match(&pdev->dev, &wonder_comp_ops, match);
+-	if (ret) {
+-		dev_err(&pdev->dev, "%s(): Missing component\n", __func__);
+-		return -ENODEV;
+-	}
+-	return wonder_debugfs_init(wonder);
++	wonder_mac80211_exit();
++	s23_wonder = NULL;
++	return ret;
+ }
+ 
+-static void wonder_remove(struct platform_device *pdev)
++static void __exit wonder_s23_exit(void)
+ {
+-	component_master_del(&pdev->dev, &wonder_comp_ops);
++	if (!s23_wonder)
++		return;
++	wondertap_unregister_ops(s23_wonder->wondertap_data.wonder_ops);
+ 	wonder_debugfs_exit();
+ 	wonder_mac80211_exit();
+ }
+-
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+-static int wonder_remove_wrapper(struct platform_device *pdev)
+-{
+-	wonder_remove(pdev);
+-	return 0;
+-}
+-#define wonder_remove wonder_remove_wrapper
+-#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0) */
+-
+-static const struct of_device_id wonder_dt_ids[] = {
+-	{ .compatible = "google,wonder-drv-v1" },
+-	{ /* sentinel */ }
+-};
+-MODULE_DEVICE_TABLE(of, wonder_dt_ids);
+-
+-static struct platform_driver wonder_driver = {
+-	.probe = wonder_probe,
+-	.remove = wonder_remove,
+-	.driver = {
+-		.name = "wonder",
+-		.of_match_table = wonder_dt_ids,
+-	},
+-};
+-module_platform_driver(wonder_driver);
++module_init(wonder_s23_init);
++module_exit(wonder_s23_exit);
+ 
+ MODULE_DESCRIPTION("Google Wonder Virtual mac80211 Driver");
+ MODULE_LICENSE("GPL");
+--- a/wonder/mac80211.c
++++ b/wonder/mac80211.c
+@@ -17,6 +17,8 @@
+ #include <linux/compiler.h>
+ #include <linux/version.h>
+ #include <linux/limits.h>
++#include <linux/gfp.h>
++#include <net/codel.h>
+ 
+ #include "core.h"
+ #include "mac80211.h"
+@@ -1037,7 +1039,7 @@
+ 			enum wondertap_station_action action)
+ {
+ 	struct wonder_sta_update_work *swork;
+-	struct ieee80211_link_sta *link_sta = &sta->deflink;
++	struct ieee80211_sta *link_sta = sta; /* S23 5.15: per-STA caps, no deflink */
+ 	struct wonder_data *wonder = hw->priv;
+ 	struct wondertap_station_info *sta_info;
+ 
+@@ -1162,6 +1164,12 @@
+ 	return wonder->iftype == NL80211_IFTYPE_ADHOC;
+ }
+ 
++/* Required by mac80211 when HAS_RATE_CONTROL is set; the firmware handles RTS. */
++static int wonder_set_rts_threshold(struct ieee80211_hw *hw, u32 value)
++{
++	return 0;
++}
++
+ static const struct ieee80211_ops wonder_mac80211_ops = {
+ 	.tx                 = wonder_tx,
+ 	.start              = wonder_start,
+@@ -1198,6 +1206,7 @@
+ 	.sta_notify = wonder_sta_notify,
+ 	.sta_set_txpwr = wonder_sta_set_txpwr,
+ 	.sta_pre_rcu_remove = wonder_sta_pre_rcu_remove,
++	.set_rts_threshold = wonder_set_rts_threshold,
+ 	.sta_rate_tbl_update = wonder_sta_rate_tbl_update,
+ 	.sta_statistics = wonder_sta_statistics,
+ 	/* --- TXQ Support --- */
+@@ -1214,8 +1223,24 @@
+ 	int ret;
+ 	struct ieee80211_hw *hw = wonder->hw;
+ 
++	struct page *pg;
++	/* mac80211's codel state for its 4096 TXQ flows: one kcalloc, 128 KB (order 5) */
++	const unsigned int cv_order = get_order(4096 * sizeof(struct codel_vars));
++
+ 	/* Set Regulator before register_hw */
+ 	wonder_set_custom_regulator(hw);
++	/*
++	 * ieee80211_register_hw() kcallocs that state with plain GFP_KERNEL, which gives up on such a
++	 * large block after one compaction pass. After hours of uptime the S23's memory is too
++	 * fragmented and the load fails with -ENOMEM (issue #7). Ask for a block that size first with
++	 * __GFP_RETRY_MAYFAIL (reclaim and compact while that makes progress), and free it right before
++	 * registering: blocks this big go straight back to the buddy lists, where the kcalloc finds one.
++	 */
++	pg = alloc_pages(GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN, cv_order);
++	if (pg)
++		__free_pages(pg, cv_order);
++	else
++		wonder_info("No free %lu KB block for mac80211 yet; registering anyway\n", (PAGE_SIZE << cv_order) >> 10);
+ 	/* Register with mac80211 */
+ 	ret = ieee80211_register_hw(hw);
+ 
+@@ -1303,6 +1328,8 @@
+ 	 * Interfaces must now be created manually.
+ 	 */
+ 	ieee80211_hw_set(hw, NO_AUTO_VIF);
++	/* S23 5.15 mac80211 has no software rate control (no minstrel); firmware picks rates */
++	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+ 
+ 	eth_random_addr(random_mac_addr);
+ 	SET_IEEE80211_PERM_ADDR(hw, random_mac_addr);
