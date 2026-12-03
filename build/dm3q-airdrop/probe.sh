@@ -85,9 +85,7 @@ radio_flags="-D__ANDROID_COMMON_KERNEL__ -DCONFIG_NL80211_TESTMODE=1"
 package="$stage/package"
 mkdir "$package"
 cp "$platform/cnss2/cnss2.ko" "$qca/kiwi_v2.ko" "$wonder/wonder.ko" "$package/"
-baseline=$(find "$out" -type f -name '*.ko' -print -quit)
-test -n "$baseline"
-expected=$(modinfo -F vermagic "$baseline")
+expected=$(python3 "$here/image_vermagic.py" "$out")
 [[ "${expected%% *}" == "$(cat "$out/include/config/kernel.release")" ]]
 for module in "$package"/*.ko; do
     [[ "$(modinfo -F vermagic "$module")" == "$expected" ]] || { echo "vermagic mismatch: $module" >&2; exit 1; }
