@@ -1003,6 +1003,7 @@ struct yucca_fc_cfg {
 	int hard_limit; /* tenths of C, clamped to [420, 480] */
 	int siop_lock;  /* 0 or 1 */
 	int dc_step;    /* 0 or 1: wired PPS DC step current unlock */
+	int wpc_step;   /* 0 or 1: wireless WPC step limit unlock */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1080,6 +1081,8 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 			cfg->siop_lock = val ? 1 : 0;
 		} else if (eq - start == 7 && memcmp(str + start, "dc_step", 7) == 0) {
 			cfg->dc_step = val ? 1 : 0;
+		} else if (eq - start == 8 && memcmp(str + start, "wpc_step", 8) == 0) {
+			cfg->wpc_step = val ? 1 : 0;
 		}
 	}
 }
@@ -1291,6 +1294,7 @@ static atomic_t yucca_fc_mode = ATOMIC_INIT(YUCCA_FC_MODE_BALANCED);
 static atomic_t yucca_fc_hard_limit = ATOMIC_INIT(YUCCA_FC_HARD_LIMIT_DEF);
 static atomic_t yucca_fc_siop_lock = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_step = ATOMIC_INIT(1);
+static atomic_t yucca_fc_wpc_step = ATOMIC_INIT(1);
 static atomic_t yucca_fc_tripped = ATOMIC_INIT(0);
 static atomic_t yucca_fc_last_real_temp = ATOMIC_INIT(0);
 static atomic_t yucca_fc_last_adj_temp = ATOMIC_INIT(0);
@@ -1299,6 +1303,7 @@ static atomic_t yucca_fc_last_adj_lrp = ATOMIC_INIT(0);
 static atomic_t yucca_fc_siop_blocked = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_peak_ma = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_lifted = ATOMIC_INIT(0);
+static atomic_t yucca_fc_wpc_lifted = ATOMIC_INIT(0);
 static char yucca_fc_em_did[64];
 
 static void __init yucca_fc_capture_em_did(void)
@@ -1456,30 +1461,44 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	int event, en, val, lifted, peak;
 	const char *fname;
 
-	if (!atomic_read(&yucca_fc_enabled) || !atomic_read(&yucca_fc_dc_step))
+	if (!atomic_read(&yucca_fc_enabled))
 		return 0;
 
-	event = (int)regs->regs[1];
 	en = (int)regs->regs[2];
-	if (event != YUCCA_FC_VOTER_CSTEP_FCC || en == 0)
+	if (en == 0)
 		return 0;
 
 	fname = (const char *)regs->regs[4];
-	if (!fname || !strstr(fname, "dc_step_charging"))
+	if (!fname)
 		return 0;
 
-	val = (int)regs->regs[3];
-	peak = atomic_read(&yucca_fc_dc_peak_ma);
-	lifted = yucca_fc_lift_dc_step_ma(val,
-					  atomic_read(&yucca_fc_mode),
-					  atomic_read(&yucca_fc_tripped) != 0,
-					  &peak);
-	if (peak != atomic_read(&yucca_fc_dc_peak_ma))
-		atomic_set(&yucca_fc_dc_peak_ma, peak);
+	/* 1) Wired PPS DC step current lift (fcc_vote event=5 only; dc_fv_vote=30 untouched) */
+	event = (int)regs->regs[1];
+	if (atomic_read(&yucca_fc_dc_step) &&
+	    event == YUCCA_FC_VOTER_CSTEP_FCC &&
+	    strstr(fname, "dc_step_charging")) {
+		val = (int)regs->regs[3];
+		peak = atomic_read(&yucca_fc_dc_peak_ma);
+		lifted = yucca_fc_lift_dc_step_ma(val,
+						  atomic_read(&yucca_fc_mode),
+						  atomic_read(&yucca_fc_tripped) != 0,
+						  &peak);
+		if (peak != atomic_read(&yucca_fc_dc_peak_ma))
+			atomic_set(&yucca_fc_dc_peak_ma, peak);
 
-	if (lifted > val) {
-		regs->regs[3] = (u64)(s64)lifted;
-		atomic_inc(&yucca_fc_dc_lifted);
+		if (lifted > val) {
+			regs->regs[3] = (u64)(s64)lifted;
+			atomic_inc(&yucca_fc_dc_lifted);
+		}
+		return 0;
+	}
+
+	/* 2) Wireless WPC step-limit relief (disables wpc_step_limit throttle vote while below hard_limit) */
+	if (atomic_read(&yucca_fc_wpc_step) &&
+	    !atomic_read(&yucca_fc_tripped) &&
+	    strstr(fname, "wpc_step_limit")) {
+		regs->regs[2] = 0; /* en = 0: release step-down vote cleanly */
+		atomic_inc(&yucca_fc_wpc_lifted);
 	}
 #endif
 	return 0;
@@ -1628,6 +1647,7 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "hard_limit=%d\n"
 		   "siop_lock=%d\n"
 		   "dc_step=%d\n"
+		   "wpc_step=%d\n"
 		   "tripped=%d\n"
 		   "real_temp=%d\n"
 		   "adj_temp=%d\n"
@@ -1635,13 +1655,15 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "adj_lrp=%d\n"
 		   "siop_blocked=%d\n"
 		   "dc_peak_ma=%d\n"
-		   "dc_step_lifted=%d\n",
+		   "dc_step_lifted=%d\n"
+		   "wpc_step_lifted=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
 		   atomic_read(&yucca_fc_hard_limit),
 		   atomic_read(&yucca_fc_siop_lock),
 		   atomic_read(&yucca_fc_dc_step),
+		   atomic_read(&yucca_fc_wpc_step),
 		   atomic_read(&yucca_fc_tripped),
 		   atomic_read(&yucca_fc_last_real_temp),
 		   atomic_read(&yucca_fc_last_adj_temp),
@@ -1649,7 +1671,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_last_adj_lrp),
 		   atomic_read(&yucca_fc_siop_blocked),
 		   atomic_read(&yucca_fc_dc_peak_ma),
-		   atomic_read(&yucca_fc_dc_lifted));
+		   atomic_read(&yucca_fc_dc_lifted),
+		   atomic_read(&yucca_fc_wpc_lifted));
 	return 0;
 }
 
@@ -1664,6 +1687,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_hard_limit, cfg->hard_limit);
 	atomic_set(&yucca_fc_siop_lock, cfg->siop_lock);
 	atomic_set(&yucca_fc_dc_step, cfg->dc_step);
+	atomic_set(&yucca_fc_wpc_step, cfg->wpc_step);
 	/* Re-evaluate trip against new hard_limit immediately */
 	{
 		int lrp = atomic_read(&yucca_fc_last_real_lrp);
@@ -1725,10 +1749,11 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		cfg.hard_limit = atomic_read(&yucca_fc_hard_limit);
 		cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
 		cfg.dc_step = atomic_read(&yucca_fc_dc_step);
+		cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		yucca_fc_apply_cfg(&cfg);
-		pr_info("yucca_fast_charge: updated cfg mode=%d hard_limit=%d siop_lock=%d dc_step=%d\n",
-			cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step);
+		pr_info("yucca_fast_charge: updated cfg mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d\n",
+			cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step);
 		goto out;
 	}
 
@@ -1764,6 +1789,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.hard_limit = atomic_read(&yucca_fc_hard_limit);
 	cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
 	cfg.dc_step = atomic_read(&yucca_fc_dc_step);
+	cfg.wpc_step = atomic_read(&yucca_fc_wpc_step);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
@@ -1774,8 +1800,8 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 #endif
-	pr_info("yucca_fast_charge: enabled=1 v%d (mode=%d hard_limit=%d siop_lock=%d dc_step=%d)\n",
-		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step);
+	pr_info("yucca_fast_charge: enabled=1 v%d (mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d)\n",
+		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step);
 
 out:
 	memzero_explicit(ctx, sizeof(*ctx));
