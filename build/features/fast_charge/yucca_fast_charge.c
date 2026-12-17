@@ -52,6 +52,14 @@
 #define YUCCA_FC_TARGET_MOD      "sec_battery"
 #define YUCCA_FC_TARGET_SYM      "sec_bat_get_temperature"
 #define YUCCA_FC_LRP_SYM         "sec_bat_store_attrs"
+#define YUCCA_FC_VOTE_SYM        "_sec_vote"
+
+/* Samsung sec_battery VOTER_CSTEP_CHG on fcc_vote (event=5; dc_fv_vote uses 30 and is never touched). */
+#define YUCCA_FC_VOTER_CSTEP_FCC 5
+#define YUCCA_FC_DC_MIN_CC_MA    2800  /* Below 2.8A is final CV trickle: never lift */
+#define YUCCA_FC_DC_45W_DETECT   5800  /* >=5.8A proves 45W PPS capable device+charger */
+#define YUCCA_FC_DC_45W_DEFAULT  8800  /* Safe default 45W Step-0 ceiling if plugged in at Step-1 */
+#define YUCCA_FC_DC_MAX_SAFE_MA  9500  /* Hard cap: never exceed 9.5A */
 
 /*
  * All temperatures are in tenths of a degree Celsius (Samsung sec_battery convention).
@@ -994,6 +1002,7 @@ struct yucca_fc_cfg {
 	int mode;       /* YUCCA_FC_MODE_BALANCED (1) or YUCCA_FC_MODE_FULL (2) */
 	int hard_limit; /* tenths of C, clamped to [420, 480] */
 	int siop_lock;  /* 0 or 1 */
+	int dc_step;    /* 0 or 1: wired PPS DC step current unlock */
 };
 
 static int yucca_fc_clamp_int(int v, int lo, int hi)
@@ -1069,8 +1078,45 @@ static void yucca_fc_parse_cfg_tokens(const char *str, size_t len,
 				YUCCA_FC_HARD_LIMIT_MIN, YUCCA_FC_HARD_LIMIT_MAX);
 		} else if (eq - start == 9 && memcmp(str + start, "siop_lock", 9) == 0) {
 			cfg->siop_lock = val ? 1 : 0;
+		} else if (eq - start == 7 && memcmp(str + start, "dc_step", 7) == 0) {
+			cfg->dc_step = val ? 1 : 0;
 		}
 	}
+}
+
+/*
+ * Pure wired PPS DC step-current lift helper for _sec_vote(fcc_vote, event=5, en=1, value, fname).
+ * Never touches float-voltage votes (event=30), never lifts final CV trickle (<2800mA),
+ * and immediately returns unmodified value when hard thermal limit is tripped.
+ */
+static int yucca_fc_lift_dc_step_ma(int value_ma, int mode, bool tripped,
+				    int *peak_ma_inout)
+{
+	int peak = peak_ma_inout ? *peak_ma_inout : 0;
+	int target;
+
+	if (value_ma <= 0 || value_ma > YUCCA_FC_DC_MAX_SAFE_MA)
+		return value_ma;
+
+	/* Learn this device/charger's native Step-0 peak current dynamically */
+	if (value_ma >= YUCCA_FC_DC_45W_DETECT && peak < YUCCA_FC_DC_45W_DEFAULT)
+		peak = YUCCA_FC_DC_45W_DEFAULT;
+	if (value_ma > peak)
+		peak = value_ma;
+	if (peak > YUCCA_FC_DC_MAX_SAFE_MA)
+		peak = YUCCA_FC_DC_MAX_SAFE_MA;
+	if (peak_ma_inout)
+		*peak_ma_inout = peak;
+
+	if (tripped || value_ma < YUCCA_FC_DC_MIN_CC_MA || peak <= value_ma)
+		return value_ma;
+
+	if (mode == YUCCA_FC_MODE_FULL)
+		target = peak;
+	else
+		target = (peak * 85) / 100;
+
+	return (target > value_ma) ? target : value_ma;
 }
 
 static int yucca_fc_update_trip_state(int real_lrp, int hard_limit, int cur_tripped)
@@ -1244,12 +1290,15 @@ static atomic_t yucca_fc_enabled = ATOMIC_INIT(0);
 static atomic_t yucca_fc_mode = ATOMIC_INIT(YUCCA_FC_MODE_BALANCED);
 static atomic_t yucca_fc_hard_limit = ATOMIC_INIT(YUCCA_FC_HARD_LIMIT_DEF);
 static atomic_t yucca_fc_siop_lock = ATOMIC_INIT(0);
+static atomic_t yucca_fc_dc_step = ATOMIC_INIT(1);
 static atomic_t yucca_fc_tripped = ATOMIC_INIT(0);
 static atomic_t yucca_fc_last_real_temp = ATOMIC_INIT(0);
 static atomic_t yucca_fc_last_adj_temp = ATOMIC_INIT(0);
 static atomic_t yucca_fc_last_real_lrp = ATOMIC_INIT(0);
 static atomic_t yucca_fc_last_adj_lrp = ATOMIC_INIT(0);
 static atomic_t yucca_fc_siop_blocked = ATOMIC_INIT(0);
+static atomic_t yucca_fc_dc_peak_ma = ATOMIC_INIT(0);
+static atomic_t yucca_fc_dc_lifted = ATOMIC_INIT(0);
 static char yucca_fc_em_did[64];
 
 static void __init yucca_fc_capture_em_did(void)
@@ -1318,6 +1367,7 @@ static size_t yucca_fc_read_sysfs_trimmed(const char *path, char *buf, size_t ca
 static DEFINE_MUTEX(yucca_fc_lock);
 static bool yucca_fc_probed;
 static bool yucca_fc_lrp_probed;
+static bool yucca_fc_vote_probed;
 
 static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -1400,8 +1450,44 @@ static int yucca_fc_lrp_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	return 0;
 }
 
+static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
+{
+#ifdef CONFIG_ARM64
+	int event, en, val, lifted, peak;
+	const char *fname;
+
+	if (!atomic_read(&yucca_fc_enabled) || !atomic_read(&yucca_fc_dc_step))
+		return 0;
+
+	event = (int)regs->regs[1];
+	en = (int)regs->regs[2];
+	if (event != YUCCA_FC_VOTER_CSTEP_FCC || en == 0)
+		return 0;
+
+	fname = (const char *)regs->regs[4];
+	if (!fname || !strstr(fname, "dc_step_charging"))
+		return 0;
+
+	val = (int)regs->regs[3];
+	peak = atomic_read(&yucca_fc_dc_peak_ma);
+	lifted = yucca_fc_lift_dc_step_ma(val,
+					  atomic_read(&yucca_fc_mode),
+					  atomic_read(&yucca_fc_tripped) != 0,
+					  &peak);
+	if (peak != atomic_read(&yucca_fc_dc_peak_ma))
+		atomic_set(&yucca_fc_dc_peak_ma, peak);
+
+	if (lifted > val) {
+		regs->regs[3] = (u64)(s64)lifted;
+		atomic_inc(&yucca_fc_dc_lifted);
+	}
+#endif
+	return 0;
+}
+
 static struct kretprobe yucca_fc_krp;
 static struct kprobe yucca_fc_lrp_kp;
+static struct kprobe yucca_fc_vote_kp;
 
 /* Must be called with yucca_fc_lock held. */
 static int yucca_fc_attach_locked(void)
@@ -1443,12 +1529,36 @@ static int yucca_fc_attach_locked(void)
 				YUCCA_FC_LRP_SYM, lrp_ret);
 		}
 	}
+
+	if (!yucca_fc_vote_probed) {
+		int vote_ret;
+
+		memset(&yucca_fc_vote_kp, 0, sizeof(yucca_fc_vote_kp));
+		yucca_fc_vote_kp.symbol_name = YUCCA_FC_VOTE_SYM;
+		yucca_fc_vote_kp.pre_handler = yucca_fc_vote_pre_handler;
+
+		vote_ret = register_kprobe(&yucca_fc_vote_kp);
+		if (vote_ret == 0) {
+			yucca_fc_vote_probed = true;
+			pr_info("yucca_fast_charge: attached DC-step vote kprobe to %s\n",
+				YUCCA_FC_VOTE_SYM);
+		} else if (vote_ret != -ENOENT) {
+			pr_warn("yucca_fast_charge: vote kprobe %s failed (%d)\n",
+				YUCCA_FC_VOTE_SYM, vote_ret);
+		}
+	}
 	return ret;
 }
 
 /* Must be called with yucca_fc_lock held. */
 static void yucca_fc_detach_locked(void)
 {
+	if (yucca_fc_vote_probed) {
+		unregister_kprobe(&yucca_fc_vote_kp);
+		yucca_fc_vote_probed = false;
+		pr_info("yucca_fast_charge: detached DC-step vote kprobe from %s\n",
+			YUCCA_FC_VOTE_SYM);
+	}
 	if (yucca_fc_lrp_probed) {
 		unregister_kprobe(&yucca_fc_lrp_kp);
 		yucca_fc_lrp_probed = false;
@@ -1517,23 +1627,29 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "mode=%d\n"
 		   "hard_limit=%d\n"
 		   "siop_lock=%d\n"
+		   "dc_step=%d\n"
 		   "tripped=%d\n"
 		   "real_temp=%d\n"
 		   "adj_temp=%d\n"
 		   "real_lrp=%d\n"
 		   "adj_lrp=%d\n"
-		   "siop_blocked=%d\n",
+		   "siop_blocked=%d\n"
+		   "dc_peak_ma=%d\n"
+		   "dc_step_lifted=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
 		   atomic_read(&yucca_fc_hard_limit),
 		   atomic_read(&yucca_fc_siop_lock),
+		   atomic_read(&yucca_fc_dc_step),
 		   atomic_read(&yucca_fc_tripped),
 		   atomic_read(&yucca_fc_last_real_temp),
 		   atomic_read(&yucca_fc_last_adj_temp),
 		   atomic_read(&yucca_fc_last_real_lrp),
 		   atomic_read(&yucca_fc_last_adj_lrp),
-		   atomic_read(&yucca_fc_siop_blocked));
+		   atomic_read(&yucca_fc_siop_blocked),
+		   atomic_read(&yucca_fc_dc_peak_ma),
+		   atomic_read(&yucca_fc_dc_lifted));
 	return 0;
 }
 
@@ -1547,6 +1663,7 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 	atomic_set(&yucca_fc_mode, cfg->mode);
 	atomic_set(&yucca_fc_hard_limit, cfg->hard_limit);
 	atomic_set(&yucca_fc_siop_lock, cfg->siop_lock);
+	atomic_set(&yucca_fc_dc_step, cfg->dc_step);
 	/* Re-evaluate trip against new hard_limit immediately */
 	{
 		int lrp = atomic_read(&yucca_fc_last_real_lrp);
@@ -1607,10 +1724,11 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		cfg.mode = atomic_read(&yucca_fc_mode);
 		cfg.hard_limit = atomic_read(&yucca_fc_hard_limit);
 		cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
+		cfg.dc_step = atomic_read(&yucca_fc_dc_step);
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + 4, trimmed_len - 4, &cfg);
 		yucca_fc_apply_cfg(&cfg);
-		pr_info("yucca_fast_charge: updated cfg mode=%d hard_limit=%d siop_lock=%d\n",
-			cfg.mode, cfg.hard_limit, cfg.siop_lock);
+		pr_info("yucca_fast_charge: updated cfg mode=%d hard_limit=%d siop_lock=%d dc_step=%d\n",
+			cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step);
 		goto out;
 	}
 
@@ -1645,6 +1763,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	cfg.mode = atomic_read(&yucca_fc_mode);
 	cfg.hard_limit = atomic_read(&yucca_fc_hard_limit);
 	cfg.siop_lock = atomic_read(&yucca_fc_siop_lock);
+	cfg.dc_step = atomic_read(&yucca_fc_dc_step);
 	if (tok_len < trimmed_len)
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
@@ -1655,8 +1774,8 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 #endif
-	pr_info("yucca_fast_charge: enabled=1 v%d (mode=%d hard_limit=%d siop_lock=%d)\n",
-		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock);
+	pr_info("yucca_fast_charge: enabled=1 v%d (mode=%d hard_limit=%d siop_lock=%d dc_step=%d)\n",
+		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step);
 
 out:
 	memzero_explicit(ctx, sizeof(*ctx));
