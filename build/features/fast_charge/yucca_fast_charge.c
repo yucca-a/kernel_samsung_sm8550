@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver (v3).
+ * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver (v3.1).
  *
  * Full parity with RAM-patch charging unlockers without modifying vendor_dlkm.img:
  *   1. Per-channel kretprobe (entry+ret) on sec_bat_get_temperature():
@@ -8,7 +8,7 @@
  *      - Full Power (mode=2): clamps temps > 29.0 C to 29.0 C (cold <29 C untouched).
  *      - Balanced (mode=1): smooth cliff-free relief (-6.0 C BAT/WPC, -12.0 C IC).
  *      - Independent safety cutoffs: BAT/LRP (user hard_limit, hyst 2.5 C),
- *        CHG/DCHG IC (68.0 C, hyst 5.0 C), USB (47.0 C, hyst 3.0 C, never spoofed),
+ *        CHG/DCHG IC (59.0 C, hyst 5.0 C, real >=58 C), USB (47.0 C, hyst 3.0 C, never spoofed),
  *        WPC (min(hard_limit+4.0 C, 52.0 C), hyst 3.0 C).
  *   2. kprobe on sec_bat_store_attrs():
  *      - "lrp": Full Power 29.0 C clamp / Balanced -8.0 C smooth relief + hard_limit.
@@ -106,7 +106,7 @@
  *
  * Independent hard thermal safety cutoffs (each clears only after hysteresis):
  *   - BAT & LRP: user hard_limit in [42.0 C, 48.0 C] (default 46.0 C), hyst 2.5 C.
- *   - CHG/DCHG IC: 68.0 C, hyst 5.0 C (eliminates 57.5 C false cutoff).
+ *   - CHG/DCHG IC: 59.0 C, hyst 5.0 C (smooth ramp 50->58 C, real >=58 C before THEM_REG).
  *   - USB: 47.0 C, hyst 3.0 C (USB thermistor is NEVER spoofed).
  *   - WPC: min(hard_limit + 4.0 C, 52.0 C), hyst 3.0 C.
  */
@@ -119,8 +119,14 @@
 #define YUCCA_FC_BAL_LRP_OFFSET  80   /* -8.0 C Balanced LRP relief */
 #define YUCCA_FC_BAL_IC_OFFSET   120  /* -12.0 C Balanced CHG/DCHG IC relief */
 #define YUCCA_FC_TEMP_TAPER_HI   580  /* 58.0 C Balanced BAT taper ceiling */
-#define YUCCA_FC_IC_HARD_LIMIT   680  /* 68.0 C independent CHG/DCHG IC limit */
-#define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
+#define YUCCA_FC_IC_HARD_LIMIT   590  /* 59.0 C independent CHG/DCHG IC limit (matches Samsung DTS) */
+#define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis (recovers at 54.0 C) */
+#define YUCCA_FC_IC_CLAMP_HI     500  /* 50.0 C: full IC relief below 50.0 C */
+#define YUCCA_FC_IC_TAPER_HI     580  /* 58.0 C: expose 100% real IC temp before hardware THEM_REG */
+#define YUCCA_FC_IC_GOV_START    480  /* 48.0 C: start smooth DC current taper */
+#define YUCCA_FC_IC_GOV_END      560  /* 56.0 C: stop lifting above stock DC step */
+#define YUCCA_FC_IC_GOV_MIN_PCT  70   /* 70% floor at 56.0 C (~51% less I^2R die heat) */
+#define YUCCA_FC_IC_GOV_STEP_MA  200  /* Quantize to 200mA steps to avoid new_iin thrashing */
 #define YUCCA_FC_USB_HARD_LIMIT  470  /* 47.0 C USB port limit (unspoofed) */
 #define YUCCA_FC_USB_HYST        30   /* 3.0 C USB recovery hysteresis */
 #define YUCCA_FC_WPC_HARD_BONUS  40   /* +4.0 C WPC coil margin above hard_limit */
@@ -1162,6 +1168,22 @@ static int yucca_fc_lift_dc_step_ma_v3(int value_ma, int mode, bool tripped,
 	return (target > value_ma) ? target : value_ma;
 }
 
+static int yucca_fc_apply_ic_governor_ma(int target_ma, int stock_ma, int real_ic)
+{
+	int pct, capped;
+
+	if (real_ic <= YUCCA_FC_IC_GOV_START || target_ma <= stock_ma)
+		return target_ma;
+	if (real_ic >= YUCCA_FC_IC_GOV_END)
+		return stock_ma;
+
+	pct = 100 - ((100 - YUCCA_FC_IC_GOV_MIN_PCT) * (real_ic - YUCCA_FC_IC_GOV_START)) /
+		    (YUCCA_FC_IC_GOV_END - YUCCA_FC_IC_GOV_START);
+	capped = (target_ma * pct) / 100;
+	capped = (capped / YUCCA_FC_IC_GOV_STEP_MA) * YUCCA_FC_IC_GOV_STEP_MA;
+	return (capped > stock_ma) ? capped : stock_ma;
+}
+
 static int yucca_fc_lift_dc_fv_mv_v3(int value_mv, int mode, bool tripped, int dt_fv_mv)
 {
 	int cap_mv, target_mv;
@@ -1229,11 +1251,18 @@ static int yucca_fc_map_bat_v3(int temp, int mode, int hard_limit, bool tripped)
 
 static int yucca_fc_map_ic_v3(int temp, int mode, bool tripped)
 {
-	if (tripped || temp <= YUCCA_FC_FULL_CLAMP_TEMP || temp >= YUCCA_FC_IC_HARD_LIMIT)
+	if (tripped || temp <= YUCCA_FC_FULL_CLAMP_TEMP || temp >= YUCCA_FC_IC_TAPER_HI)
 		return temp;
-	if (mode == YUCCA_FC_MODE_FULL)
-		return YUCCA_FC_FULL_CLAMP_TEMP;
-	return yucca_fc_map_smooth(temp, YUCCA_FC_BAL_IC_OFFSET, 580, YUCCA_FC_IC_HARD_LIMIT);
+	if (mode == YUCCA_FC_MODE_FULL) {
+		if (temp <= YUCCA_FC_IC_CLAMP_HI)
+			return YUCCA_FC_FULL_CLAMP_TEMP;
+		return YUCCA_FC_FULL_CLAMP_TEMP +
+		       ((temp - YUCCA_FC_IC_CLAMP_HI) *
+			(YUCCA_FC_IC_TAPER_HI - YUCCA_FC_FULL_CLAMP_TEMP)) /
+		       (YUCCA_FC_IC_TAPER_HI - YUCCA_FC_IC_CLAMP_HI);
+	}
+	return yucca_fc_map_smooth(temp, YUCCA_FC_BAL_IC_OFFSET,
+				   YUCCA_FC_IC_CLAMP_HI, YUCCA_FC_IC_TAPER_HI);
 }
 
 static int yucca_fc_map_lrp_v3(int temp, int mode, int hard_limit, bool tripped)
@@ -1373,6 +1402,7 @@ static atomic_t yucca_fc_siop_blocked = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dt_dc_peak_ma = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_peak_ma = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dt_dc_fv_mv = ATOMIC_INIT(YUCCA_FC_DC_FV_DEF_MV);
+static atomic_t yucca_fc_charging = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_active = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_lifted = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_fv_lifted = ATOMIC_INIT(0);
@@ -1390,6 +1420,24 @@ static bool yucca_fc_trip_update(unsigned int bit, int temp, int limit, int hyst
 
 	atomic_set(&yucca_fc_tripped, next ? 1 : 0);
 	return next != 0;
+}
+
+static void yucca_fc_seed_charging_state(void)
+{
+	struct power_supply *psy;
+	union power_supply_propval val = {0};
+
+	psy = power_supply_get_by_name("battery");
+	if (!psy) {
+		atomic_set(&yucca_fc_charging, 1);
+		return;
+	}
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS, &val) == 0)
+		atomic_set(&yucca_fc_charging,
+			   (val.intval == POWER_SUPPLY_STATUS_CHARGING) ? 1 : 0);
+	else
+		atomic_set(&yucca_fc_charging, 1);
+	power_supply_put(psy);
 }
 
 static void __init yucca_fc_capture_dt_caps(void)
@@ -1627,7 +1675,7 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 {
 	struct yucca_fc_thm_ctx *tctx = (struct yucca_fc_thm_ctx *)ri->data;
 	int temp, adj, mode, hard_limit, prev_trip;
-	bool tripped;
+	bool tripped, is_charging;
 
 	if (!atomic_read(&yucca_fc_enabled))
 		return 0;
@@ -1641,9 +1689,11 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 	prev_trip = atomic_read(&yucca_fc_tripped);
 	adj = temp;
 
+	is_charging = atomic_read(&yucca_fc_charging) != 0;
+
 	if (!tctx->valid) {
 		/* Conservative fallback if thm_info could not be read: never trip at 58 C IC temp */
-		if (temp < 520)
+		if (is_charging && temp < 520)
 			adj = yucca_fc_map_bat_v3(temp, YUCCA_FC_MODE_BALANCED,
 						hard_limit, prev_trip != 0);
 		goto apply_adj;
@@ -1654,7 +1704,9 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 	case YUCCA_FC_CH_SUB_BAT:
 		tripped = yucca_fc_trip_update(YUCCA_FC_TRIP_BAT, temp,
 					       hard_limit, YUCCA_FC_HYST);
-		adj = yucca_fc_map_bat_v3(temp, mode, hard_limit, tripped);
+		adj = is_charging
+			? yucca_fc_map_bat_v3(temp, mode, hard_limit, tripped)
+			: temp;
 		if (tctx->channel == YUCCA_FC_CH_BAT) {
 			atomic_set(&yucca_fc_last_real_temp, temp);
 			atomic_set(&yucca_fc_last_adj_temp, adj);
@@ -1670,7 +1722,9 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 		tripped = yucca_fc_trip_update(YUCCA_FC_TRIP_WPC, temp,
 					       yucca_fc_wpc_limit(hard_limit),
 					       YUCCA_FC_WPC_HYST);
-		adj = yucca_fc_map_bat_v3(temp, mode, hard_limit, tripped);
+		adj = is_charging
+			? yucca_fc_map_bat_v3(temp, mode, hard_limit, tripped)
+			: temp;
 		if ((tripped ? 1 : 0) != prev_trip)
 			pr_info("yucca_fast_charge: wpc trip=%d mask=0x%x (real_wpc=%d)\n",
 				tripped ? 1 : 0, atomic_read(&yucca_fc_trip_mask), temp);
@@ -1685,7 +1739,9 @@ static int yucca_fc_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 		tripped = yucca_fc_trip_update(YUCCA_FC_TRIP_IC, temp,
 					       YUCCA_FC_IC_HARD_LIMIT,
 					       YUCCA_FC_IC_HYST);
-		adj = yucca_fc_map_ic_v3(temp, mode, tripped);
+		adj = is_charging
+			? yucca_fc_map_ic_v3(temp, mode, tripped)
+			: temp;
 		if ((tripped ? 1 : 0) != prev_trip)
 			pr_info("yucca_fast_charge: ic trip=%d mask=0x%x (ch=%d real_ic=%d)\n",
 				tripped ? 1 : 0, atomic_read(&yucca_fc_trip_mask),
@@ -1750,8 +1806,12 @@ static int yucca_fc_lrp_pre_handler(struct kprobe *p, struct pt_regs *regs)
 					real_lrp, hard_limit);
 			}
 		}
-		yucca_fc_rewrite_lrp_buf_v2(buf, count, mode, hard_limit,
-					    next_trip, &real_lrp, &adj_lrp);
+		if (atomic_read(&yucca_fc_charging)) {
+			yucca_fc_rewrite_lrp_buf_v2(buf, count, mode, hard_limit,
+						    next_trip, &real_lrp, &adj_lrp);
+		} else {
+			adj_lrp = real_lrp;
+		}
 		if (real_lrp > -200 && real_lrp < 900) {
 			atomic_set(&yucca_fc_last_real_lrp, real_lrp);
 			atomic_set(&yucca_fc_last_adj_lrp, adj_lrp);
@@ -1828,12 +1888,24 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 				      ename, sizeof(ename)))
 		return 0;
 
+	/* 0) Track wired/wireless charging attach & detach cleanly */
+	if (strcmp(vname, "CHGEN") == 0 && strcmp(ename, "VOTER_CABLE") == 0) {
+		if (en == 0) {
+			atomic_set(&yucca_fc_charging, 0);
+			atomic_set(&yucca_fc_dc_active, 0);
+		} else if (val == 0) {
+			atomic_set(&yucca_fc_charging, 1);
+		}
+		return 0;
+	}
+
 	/* 1) Wired PPS DC float-voltage unlock (DCFV + VOTER_DC_STEP_CHARGE) */
 	if (strcmp(vname, "DCFV") == 0 && strcmp(ename, "VOTER_DC_STEP_CHARGE") == 0) {
 		if (en == 0) {
 			atomic_set(&yucca_fc_dc_active, 0);
 			return 0;
 		}
+		atomic_set(&yucca_fc_charging, 1);
 		atomic_set(&yucca_fc_dc_active, 1);
 		if (atomic_read(&yucca_fc_dc_step) && !tripped) {
 			int lifted_fv = yucca_fc_lift_dc_fv_mv_v3(
@@ -1852,9 +1924,12 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 		bool is_dc_caller;
 
 		if (en == 0) {
+			atomic_set(&yucca_fc_charging, 0);
 			atomic_set(&yucca_fc_dc_active, 0);
 			return 0;
 		}
+		if (val > 0)
+			atomic_set(&yucca_fc_charging, 1);
 		is_dc_caller = (fname && strstr(fname, "dc_step_charging") != NULL);
 		if (is_dc_caller)
 			atomic_set(&yucca_fc_dc_active, 1);
@@ -1867,8 +1942,13 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 			int lifted = yucca_fc_lift_dc_step_ma_v3(
 				val, mode, tripped,
 				atomic_read(&yucca_fc_dt_dc_peak_ma), &peak);
+			int real_chg = atomic_read(&yucca_fc_last_real_chg);
+			int real_dchg = atomic_read(&yucca_fc_last_real_dchg);
+			int real_ic = (real_dchg > real_chg) ? real_dchg : real_chg;
+
 			if (peak != atomic_read(&yucca_fc_dc_peak_ma))
 				atomic_set(&yucca_fc_dc_peak_ma, peak);
+			lifted = yucca_fc_apply_ic_governor_ma(lifted, val, real_ic);
 			if (lifted > val) {
 				regs->regs[3] = (u64)(s64)lifted;
 				atomic_inc(&yucca_fc_dc_lifted);
@@ -1901,11 +1981,10 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	}
 
-	/* 5) Full-mode thermal voter safety net (FCC / ICL / IV) */
+	/* 5) Full-mode thermal voter safety net (FCC / ICL / IV; NEVER silence VOTER_CHG_TEMP) */
 	if (mode == YUCCA_FC_MODE_FULL && is_cur_rail && val > 0 &&
 	    (strcmp(ename, "VOTER_LRP_TEMP") == 0 ||
-	     strcmp(ename, "VOTER_MIX_LIMIT") == 0 ||
-	     strcmp(ename, "VOTER_CHG_TEMP") == 0)) {
+	     strcmp(ename, "VOTER_MIX_LIMIT") == 0)) {
 		regs->regs[2] = 0;
 		return 0;
 	}
@@ -2084,7 +2163,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "real_wpc=%d\n"
 		   "dc_active=%d\n"
 		   "dc_fv_mv=%d\n"
-		   "dc_fv_lifted=%d\n",
+		   "dc_fv_lifted=%d\n"
+		   "charging=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
@@ -2108,7 +2188,8 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_last_real_wpc),
 		   atomic_read(&yucca_fc_dc_active),
 		   atomic_read(&yucca_fc_dt_dc_fv_mv),
-		   atomic_read(&yucca_fc_dc_fv_lifted));
+		   atomic_read(&yucca_fc_dc_fv_lifted),
+		   atomic_read(&yucca_fc_charging));
 	return 0;
 }
 
@@ -2173,6 +2254,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		atomic_set(&yucca_fc_enabled, 0);
 		atomic_set(&yucca_fc_tripped, 0);
 		atomic_set(&yucca_fc_trip_mask, 0);
+		atomic_set(&yucca_fc_charging, 0);
 		atomic_set(&yucca_fc_dc_active, 0);
 		yucca_fc_qi2_mpp_set(false);
 #ifdef CONFIG_KRETPROBES
@@ -2242,6 +2324,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		yucca_fc_parse_cfg_tokens(ctx->kbuf + tok_len, trimmed_len - tok_len, &cfg);
 	yucca_fc_apply_cfg(&cfg);
 
+	yucca_fc_seed_charging_state();
 	atomic_set(&yucca_fc_enabled, 1);
 	yucca_fc_qi2_mpp_set(cfg.wpc_step != 0);
 #ifdef CONFIG_KRETPROBES
@@ -2249,8 +2332,9 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 #endif
-	pr_info("yucca_fast_charge: enabled=1 v%d (mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d)\n",
-		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step);
+	pr_info("yucca_fast_charge: enabled=1 v3.1 (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d)\n",
+		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step,
+		atomic_read(&yucca_fc_charging));
 
 out:
 	memzero_explicit(ctx, sizeof(*ctx));
@@ -2288,7 +2372,7 @@ static int __init yucca_fast_charge_init(void)
 #ifdef CONFIG_KRETPROBES
 	register_module_notifier(&yucca_fc_nb);
 #endif
-	pr_info("yucca_fast_charge: initialized v%d (default=0, unloaded; Ed25519 required, per-channel+DCFV+VOTER_CABLE+SIOP+WPC+DT)\n",
+	pr_info("yucca_fast_charge: initialized v3.1 (abi=%d default=0, unloaded; IC-gov+charging-gate+DCFV+VOTER_CABLE+SIOP+WPC+DT)\n",
 		YUCCA_FC_VERSION);
 	return 0;
 }
