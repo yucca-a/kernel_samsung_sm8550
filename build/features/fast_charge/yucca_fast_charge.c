@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver (v3.3.1).
+ * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver (v3.4.1).
  *
  * Full parity with RAM-patch charging unlockers without modifying vendor_dlkm.img:
  *   1. Per-channel kretprobe (entry+ret) on sec_bat_get_temperature():
  *      - Separates BAT/SUB_BAT, WPC, CHG/DCHG IC (including CHG_ADC source=3 where routed),
  *        USB, and BLKT channels cleanly.
  *      - Full Power (mode=2): clamps temps > 29.0 C to 29.0 C (cold <29 C untouched),
- *        holds IC relief flat to 56.0 C before ramping smoothly to 59.0 C.
+ *        holds IC relief flat to 57.5 C before ramping smoothly to 59.0 C.
  *      - Balanced (mode=1): smooth cliff-free relief (-6.0 C BAT/WPC, -8.0 C LRP, -12.0 C IC).
  *      - Independent safety cutoffs: BAT/LRP (user hard_limit, hyst 2.5 C),
  *        CHG/DCHG IC (59.0 C, hyst 5.0 C), USB (47.0 C, hyst 3.0 C, never spoofed),
@@ -114,7 +114,7 @@
  *
  * Independent hard thermal safety cutoffs (each clears only after hysteresis):
  *   - BAT & LRP: user hard_limit in [42.0 C, 48.0 C] (default 46.0 C), hyst 2.5 C.
- *   - CHG/DCHG IC: Balanced 59.0 C / Full Power 60.0 C, hyst 5.0 C.
+ *   - CHG/DCHG IC: 59.0 C (Balanced & Full Power), hyst 5.0 C; 57.0 C 82% cushion.
  *   - USB: 47.0 C, hyst 3.0 C (USB thermistor is NEVER spoofed).
  *   - WPC: min(hard_limit + 4.0 C, 52.0 C), hyst 3.0 C.
  */
@@ -128,11 +128,11 @@
 #define YUCCA_FC_BAL_IC_OFFSET   120  /* -12.0 C Balanced CHG/DCHG IC relief */
 #define YUCCA_FC_TEMP_TAPER_HI   580  /* 58.0 C Balanced BAT taper ceiling */
 #define YUCCA_FC_IC_HARD_LIMIT_BAL  590 /* 59.0 C Balanced CHG/DCHG IC limit */
-#define YUCCA_FC_IC_HARD_LIMIT_FULL 600 /* 60.0 C Full Power CHG/DCHG IC limit (matches fk-samsung) */
+#define YUCCA_FC_IC_HARD_LIMIT_FULL 590 /* 59.0 C Full Power CHG/DCHG IC limit (matches Samsung DTS) */
 #define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis */
 #define YUCCA_FC_IC_CLAMP_HI_BAL  560 /* 56.0 C: flat Balanced IC relief below 56.0 C */
-#define YUCCA_FC_IC_CLAMP_HI_FULL 585 /* 58.5 C: flat Full IC relief below 58.5 C */
-#define YUCCA_FC_IC_GOV_DOWN_C   570   /* 57.0 C: engage single protective IC current cushion (Balanced) */
+#define YUCCA_FC_IC_CLAMP_HI_FULL 575 /* 57.5 C: flat Full IC relief across 57.0 C cushion inertia */
+#define YUCCA_FC_IC_GOV_DOWN_C   570   /* 57.0 C: engage single protective IC current cushion (Balanced & Full) */
 #define YUCCA_FC_IC_GOV_UP_C     500   /* 50.0 C: 7.0 C hysteresis recovery, avoid re-engage loop */
 #define YUCCA_FC_IC_GOV_EMERG_C  580   /* 58.0 C: bypass dwell hold for emergency step-down */
 #define YUCCA_FC_IC_GOV_CAP_PCT  82    /* 82% current (~33% less I^2R IC heat) */
@@ -2780,12 +2780,7 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 
 			if (peak != atomic_read(&yucca_fc_dc_peak_ma))
 				atomic_set(&yucca_fc_dc_peak_ma, peak);
-			if (mode == YUCCA_FC_MODE_FULL) {
-				/* Full Power parity with fk-samsung: no 57 C 82% pre-throttle */
-				if (atomic_read(&yucca_fc_ic_gov_tier) != 0 ||
-				    atomic_read(&yucca_fc_ic_gov_cap_ma) != 0)
-					yucca_fc_ic_gov_reset();
-			} else if (!tripped) {
+			if (!tripped) {
 				int real_chg = atomic_read(&yucca_fc_last_real_chg);
 				int real_dchg = atomic_read(&yucca_fc_last_real_dchg);
 				int real_ic = (real_dchg > real_chg) ? real_dchg : real_chg;
@@ -3097,8 +3092,6 @@ static void yucca_fc_apply_cfg(const struct yucca_fc_cfg *cfg)
 			yucca_fc_trip_update(YUCCA_FC_TRIP_IC, ic,
 					     yucca_fc_ic_hard_limit(cfg->mode),
 					     YUCCA_FC_IC_HYST);
-		if (cfg->mode == YUCCA_FC_MODE_FULL)
-			yucca_fc_ic_gov_reset();
 	}
 }
 
@@ -3218,7 +3211,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 #endif
-	pr_info("yucca_fast_charge: enabled=1 v3.4 (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d dc_ram=%d)\n",
+	pr_info("yucca_fast_charge: enabled=1 v3.4.1 (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d dc_ram=%d)\n",
 		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step,
 		atomic_read(&yucca_fc_charging), atomic_read(&yucca_fc_dc_ram_patched));
 
@@ -3261,7 +3254,7 @@ static int __init yucca_fast_charge_init(void)
 #ifdef CONFIG_KRETPROBES
 	register_module_notifier(&yucca_fc_nb);
 #endif
-	pr_info("yucca_fast_charge: initialized v3.4 (abi=%d default=0, unloaded; IC-Full60C/Bal59C+ARM64-DC-RAM-lock+VOTER_CHG_TEMP+DCFV+SIOP+WPC+DT)\n",
+	pr_info("yucca_fast_charge: initialized v3.4.1 (abi=%d default=0, unloaded; IC-59C+57C-82%%+ARM64-DC-RAM-lock+VOTER_CHG_TEMP+DCFV+SIOP+WPC+DT)\n",
 		YUCCA_FC_VERSION);
 	return 0;
 }
